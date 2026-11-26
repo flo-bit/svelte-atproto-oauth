@@ -2,20 +2,21 @@ import '@atcute/bluesky';
 import { Client, simpleFetchHandler } from '@atcute/client';
 import type { AppBskyActorDefs } from '@atcute/bluesky';
 import type { Did } from '@atcute/lexicons';
-import type { Store } from '@atcute/oauth-node-client';
-import { describeRepo, readThroughCache, type LoadMiniDocOptions } from '../helper/index.js';
+import {
+	describeRepo,
+	readThroughCache,
+	type CacheOption,
+	type LoadMiniDocOptions
+} from '../helper/index.js';
 import { requiredEndpoint, networkFetch, networkCacheKey, type IdentityOptions } from '../network/index.js';
 
 export type BskyProfile = AppBskyActorDefs.ProfileViewDetailed;
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-type Cache = Store<string, any>;
-
 export interface LoadBskyProfileOptions extends LoadMiniDocOptions {
 	/** AppView URL. Default `https://public.api.bsky.app`. */
 	appview?: string;
-	/** Optional cache. Any `Store`. */
-	cache?: Cache;
+	/** Optional cache. Any `Store` or store factory (e.g. `cloudflareKV('PROFILE_CACHE')`). */
+	cache?: CacheOption;
 }
 
 /**
@@ -83,7 +84,7 @@ export async function loadBskyProfiles(
 	const result: Record<string, BskyProfile | undefined> = {};
 	if (dids.length === 0) return result;
 
-	const cache = options.cache;
+	const cache = typeof options.cache === 'function' ? (options.cache() ?? undefined) : options.cache;
 	const toFetch: Did[] = [];
 
 	if (cache) {

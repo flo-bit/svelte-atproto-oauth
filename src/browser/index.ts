@@ -13,7 +13,7 @@ import {
 import { createActorResolver, type IdentityOptions } from '../network/index.js';
 import { Client } from '@atcute/client';
 import type { ActorIdentifier, Did } from '@atcute/lexicons';
-import { dev } from '$app/environment';
+import { dev } from '$app/env';
 import {
 	hasCapability,
 	hasScopes,

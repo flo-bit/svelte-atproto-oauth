@@ -12,16 +12,23 @@ import * as TID from '@atcute/tid';
 export type Collection = `${string}.${string}.${string}`;
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-type Cache = Store<string, any>;
+export type CacheStore = Store<string, any>;
+export type CacheOption = CacheStore | (() => CacheStore | undefined | null);
+
+function resolveCache(cache: CacheOption | undefined): CacheStore | undefined {
+	if (!cache) return undefined;
+	return typeof cache === 'function' ? (cache() ?? undefined) : cache;
+}
 
 export async function readThroughCache<T>(
-	cache: Cache | undefined,
+	cache: CacheOption | undefined,
 	key: string,
 	load: () => Promise<T | undefined>
 ): Promise<T | undefined> {
-	if (cache) {
+	const store = resolveCache(cache);
+	if (store) {
 		try {
-			const hit = (await cache.get(key)) as T | undefined;
+			const hit = (await store.get(key)) as T | undefined;
 			if (hit !== undefined) return hit;
 		} catch (e) {
 			console.error('[atproto-oauth] cache get failed:', e);
@@ -30,11 +37,11 @@ export async function readThroughCache<T>(
 
 	const value = await load();
 
-	if (cache && value !== undefined) {
+	if (store && value !== undefined) {
 		// Some `Store` implementations (e.g. atcute's `MemoryStore`) return
 		// `void` synchronously rather than a Promise. Wrap with `Promise.resolve`
 		// to handle both, fire-and-forget so the response isn't blocked on cache writes.
-		Promise.resolve(cache.set(key, value)).catch((e: unknown) => {
+		Promise.resolve(store.set(key, value)).catch((e: unknown) => {
 			console.error('[atproto-oauth] cache set failed:', e);
 		});
 	}
@@ -203,8 +210,8 @@ async function fallbackMiniDoc(
 }
 
 export interface LoadMiniDocOptions extends SlingshotOptions {
-	/** Optional cache keyed by the input identifier. */
-	cache?: Cache;
+	/** Optional cache keyed by the input identifier. Accepts a `Store` or store factory. */
+	cache?: CacheOption;
 	/** DoH resolver URL for the fallback path. Default Mozilla/Cloudflare. */
 	doh?: string;
 }
@@ -453,8 +460,8 @@ export function createTID(): string {
 }
 
 export interface LoadHandleOptions extends LoadMiniDocOptions {
-	/** Optional cache keyed by DID. Any `Store` (memory, cloudflareKV, upstashRedis, …). */
-	cache?: Cache;
+	/** Optional cache keyed by DID. Any `Store` or store factory (memory, cloudflareKV, upstashRedis, …). */
+	cache?: CacheOption;
 	/** Slingshot instance URL, or `false` to disable. Default `https://slingshot.microcosm.blue`. */
 	slingshot?: false | string;
 	/** DoH resolver URL for the fallback path. Default Mozilla/Cloudflare. */

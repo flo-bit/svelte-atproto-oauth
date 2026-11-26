@@ -1,4 +1,5 @@
 import type { Store } from '@atcute/oauth-node-client';
+import { dev } from '$app/env';
 import { getRequestEvent } from '$app/server';
 
 /**
@@ -26,6 +27,113 @@ export interface CloudflareKVOptions {
 	ttl?: number;
 }
 
+export class CloudflareKVBindingError extends Error {
+	readonly bindingName: string;
+
+	constructor(bindingName: string) {
+		super(
+			`atproto-oauth: Cloudflare KV binding "${bindingName}" is not available. ` +
+				'Add it to wrangler.jsonc and deploy with @sveltejs/adapter-cloudflare, ' +
+				'or pass a KVNamespace directly.'
+		);
+		this.name = 'CloudflareKVBindingError';
+		this.bindingName = bindingName;
+	}
+}
+
+type EnvRecord = Record<string, unknown>;
+
+// Runtime-constructed specifier so non-Cloudflare builds (adapter-auto,
+// adapter-node, Kit 2 adapter-cloudflare 7, Node tests) never fail trying
+// to bundle `cloudflare:workers`, while workerd resolves it natively.
+const WORKERS_MODULE = ['cloudflare', 'workers'].join(':');
+
+let workersEnv: EnvRecord | undefined;
+let workersEnvLoaded = false;
+let workersEnvPromise: Promise<void> | undefined;
+const warnedMissingBindings = new Set<string>();
+
+function isKVNamespaceLike(value: unknown): value is KVNamespaceLike {
+	return (
+		typeof value === 'object' &&
+		value !== null &&
+		typeof (value as KVNamespaceLike).get === 'function' &&
+		typeof (value as KVNamespaceLike).put === 'function' &&
+		typeof (value as KVNamespaceLike).delete === 'function'
+	);
+}
+
+function readBinding(env: EnvRecord | undefined, bindingName: string): KVNamespaceLike | undefined {
+	if (!env) return undefined;
+	try {
+		const value = env[bindingName];
+		return isKVNamespaceLike(value) ? value : undefined;
+	} catch {
+		// Adapter virtual modules throw when accessed during prerender/build.
+		return undefined;
+	}
+}
+
+function fromPlatformEnv(bindingName: string): KVNamespaceLike | undefined {
+	try {
+		// `App.Platform` is user-augmented; cast through unknown so the
+		// store doesn't depend on `env` being declared in the user's app.d.ts.
+		const platform = getRequestEvent().platform as unknown as
+			| { env?: EnvRecord }
+			| undefined;
+		return readBinding(platform?.env, bindingName);
+	} catch {
+		// Outside a SvelteKit request context (e.g. build/prerender or direct call).
+		return undefined;
+	}
+}
+
+function fromPlatformProxy(bindingName: string): KVNamespaceLike | undefined {
+	// `@sveltejs/adapter-cloudflare` 8 exposes Wrangler's `getPlatformProxy()`
+	// on globalThis during `vite dev` / `vite preview` (Node SSR).
+	const proxy = (
+		globalThis as { __sveltekit_cloudflare_platform?: { env?: EnvRecord } }
+	).__sveltekit_cloudflare_platform;
+	return readBinding(proxy?.env, bindingName);
+}
+
+function loadWorkersEnv(): Promise<void> {
+	if (!workersEnvPromise) {
+		workersEnvPromise = (
+			import(/* @vite-ignore */ WORKERS_MODULE) as Promise<{ env?: EnvRecord }>
+		).then(
+			(mod) => {
+				// Store without returning the env Proxy through Promise resolution,
+				// which would probe `.then` and throw in adapter-cloudflare's prerender stub.
+				workersEnv = mod.env;
+				workersEnvLoaded = true;
+			},
+			() => {
+				workersEnvLoaded = true;
+			}
+		);
+	}
+	return workersEnvPromise;
+}
+
+function lookupBindingSync(bindingName: string): KVNamespaceLike | undefined {
+	return (
+		fromPlatformEnv(bindingName) ??
+		readBinding(workersEnv, bindingName) ??
+		fromPlatformProxy(bindingName)
+	);
+}
+
+function warnMissingBindingOnce(bindingName: string): void {
+	if (warnedMissingBindings.has(bindingName)) return;
+	warnedMissingBindings.add(bindingName);
+	console.error(
+		`[atproto-oauth] Cloudflare KV binding "${bindingName}" is not available outside dev. ` +
+			'Add it to wrangler.jsonc and deploy with @sveltejs/adapter-cloudflare, ' +
+			'or pass a KVNamespace directly.'
+	);
+}
+
 class CloudflareKVStore<K extends string, V> implements Store<K, V> {
 	constructor(
 		private readonly kv: KVNamespaceLike,
@@ -39,9 +147,8 @@ class CloudflareKVStore<K extends string, V> implements Store<K, V> {
 	}
 
 	async set(key: K, value: V): Promise<void> {
-		await this.kv.put(key, JSON.stringify(value), {
-			expirationTtl: this.ttl
-		});
+		const options = this.ttl !== undefined ? { expirationTtl: this.ttl } : undefined;
+		await this.kv.put(key, JSON.stringify(value), options);
 	}
 
 	async delete(key: K): Promise<void> {
@@ -58,15 +165,56 @@ class CloudflareKVStore<K extends string, V> implements Store<K, V> {
 	}
 }
 
+class LazyCloudflareKVStore<K extends string, V> implements Store<K, V> {
+	constructor(
+		private readonly bindingName: string,
+		private readonly ttl: number | undefined
+	) {}
+
+	private async resolve(): Promise<CloudflareKVStore<K, V>> {
+		let ns = lookupBindingSync(this.bindingName);
+		if (!ns && !workersEnvLoaded) {
+			await loadWorkersEnv();
+			ns = readBinding(workersEnv, this.bindingName);
+		}
+		if (!ns) {
+			warnMissingBindingOnce(this.bindingName);
+			throw new CloudflareKVBindingError(this.bindingName);
+		}
+		return new CloudflareKVStore<K, V>(ns, this.ttl);
+	}
+
+	async get(key: K): Promise<V | undefined> {
+		return (await this.resolve()).get(key);
+	}
+
+	async set(key: K, value: V): Promise<void> {
+		return (await this.resolve()).set(key, value);
+	}
+
+	async delete(key: K): Promise<void> {
+		return (await this.resolve()).delete(key);
+	}
+
+	async clear(): Promise<void> {
+		return (await this.resolve()).clear();
+	}
+}
+
 /**
  * Wrap a Cloudflare KV namespace as a `Store`.
  *
  * Two forms:
- * - `cloudflareKV(bindingName)` — factory that reads
- *   `event.platform.env[bindingName]` per request. Returns `undefined` when
- *   the binding is missing (typical in dev without wrangler), so the lib's
- *   in-memory fallback kicks in. **Recommended.**
- * - `cloudflareKV(namespace)` — direct: pass the binding yourself.
+ * - `cloudflareKV(bindingName)` — factory that resolves `bindingName` per
+ *   request from `event.platform.env` (SvelteKit 2) or `cloudflare:workers`
+ *   `env` (SvelteKit 3 / adapter-cloudflare 8, including Vite's local
+ *   platform proxy). In dev, returns `undefined` when the binding is missing
+ *   so the in-memory fallback kicks in; outside dev, missing bindings log an
+ *   error and reject with `CloudflareKVBindingError` instead of silently
+ *   falling back to memory. **Recommended.**
+ * - `cloudflareKV(namespace)` — direct: pass a `KVNamespace` binding yourself
+ *   (wrap in a function if reading from `cloudflare:workers`, since bindings
+ *   are unavailable during build/prerender).
  */
 export function cloudflareKV<K extends string, V>(
 	bindingName: string,
@@ -82,14 +230,16 @@ export function cloudflareKV<K extends string, V>(
 ): Store<K, V> | (() => Store<K, V> | undefined) {
 	if (typeof arg === 'string') {
 		return () => {
-			// `App.Platform` is user-augmented; cast through unknown so the
-			// store doesn't depend on `env` being declared in the user's app.d.ts.
-			const platform = getRequestEvent().platform as unknown as
-				| { env?: Record<string, KVNamespaceLike | undefined> }
-				| undefined;
-			const ns = platform?.env?.[arg];
-			return ns ? new CloudflareKVStore<K, V>(ns, opts.ttl) : undefined;
+			const ns = lookupBindingSync(arg);
+			if (ns) return new CloudflareKVStore<K, V>(ns, opts.ttl);
+			if (dev) return undefined;
+			return new LazyCloudflareKVStore<K, V>(arg, opts.ttl);
 		};
+	}
+	if (!isKVNamespaceLike(arg)) {
+		throw new TypeError(
+			'atproto-oauth: cloudflareKV() expected a KVNamespace binding or binding name'
+		);
 	}
 	return new CloudflareKVStore<K, V>(arg, opts.ttl);
 }

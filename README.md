@@ -12,7 +12,7 @@ For one-shot setup of a fresh SvelteKit project, use the [`@svelte-atproto/sv`](
 npx sv add @svelte-atproto
 ```
 
-Supports SvelteKit 2 and 3 with Svelte 5.
+Supports SvelteKit 2 (`>=2.63.0`) and 3 with Svelte 5.
 
 ## Quick start (manual)
 
@@ -483,7 +483,7 @@ Or implement your own — anything matching atcute's `Store<K, V>` interface wor
 
 For multiple workers, configure `requestLock(name, operation)` with a distributed lock and use strongly consistent session storage. Cloudflare KV is eventually consistent: a lock alone does not make its read-modify-write operations atomic. State storage must also support timely, single-use callback consumption.
 
-`cloudflareKV` accepts either a binding name (looks it up via `getRequestEvent().platform.env`) or a `KVNamespace` directly.
+`cloudflareKV` accepts either a binding name or a `KVNamespace` directly. Name-based lookups (`cloudflareKV('OAUTH_SESSIONS')`) resolve `event.platform.env` on SvelteKit 2 and `cloudflare:workers` `env` on SvelteKit 3 / `@sveltejs/adapter-cloudflare` 8 (including Vite's local platform proxy in dev/preview). In dev, a missing binding falls back to in-memory storage; outside dev, missing bindings log an error and reject with `CloudflareKVBindingError` instead of silently falling back to memory. When passing a binding directly from `cloudflare:workers`, wrap it in a function (`() => cloudflareKV(env.OAUTH_SESSIONS)`) because Worker bindings are unavailable during build/prerender.
 
 ## CLI
 

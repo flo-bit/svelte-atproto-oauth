@@ -17,7 +17,7 @@ Object.assign(globalThis, {
 // tests use the real installed SDK; only transport and identity discovery are replaced.
 const mocks = new Map([
 	['$app/server', new URL('./svelte-context.mjs', import.meta.url).href],
-	['$app/environment', new URL('./svelte-environment.mjs', import.meta.url).href],
+	['$app/env', new URL('./svelte-environment.mjs', import.meta.url).href],
 	['<sveltekit:generated>/server.js', new URL('./svelte-generated.mjs', import.meta.url).href],
 	['@atcute/oauth-node-client', new URL('./node-sdk.mjs', import.meta.url).href],
 	['@atcute/oauth-browser-client', new URL('./browser-sdk.mjs', import.meta.url).href]
@@ -32,8 +32,9 @@ registerHooks({
 		return next(specifier, context);
 	},
 	load(url, context, next) {
-		if (url.endsWith('.ts') && url.includes('/src/')) {
-			const source = ts.transpileModule(readFileSync(fileURLToPath(url), 'utf8'), {
+		const pathname = url.startsWith('file:') ? fileURLToPath(url) : '';
+		if (pathname.endsWith('.ts') && pathname.includes('/src/')) {
+			const source = ts.transpileModule(readFileSync(pathname, 'utf8'), {
 				compilerOptions: {
 					target: ts.ScriptTarget.ES2022,
 					module: ts.ModuleKind.ESNext,
