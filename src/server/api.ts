@@ -4,8 +4,9 @@ import type { ActorIdentifier, Did } from '@atcute/lexicons';
 import type { Client } from '@atcute/client';
 import type { OAuthSession } from '@atcute/oauth-node-client';
 import { createOAuthClient } from './oauth.js';
-import { getSignedCookie } from './cookie.js';
-import { clearAuthCookies, COOKIE_DID } from './cookies.js';
+import { clearAuthCookies } from './cookies.js';
+import { boundSession, readSessionCookie, sessionBoundConfig } from './session-cookie.js';
+import { bindingHash, createBrowserBinding, setFlowCookie } from './flow-cookie.js';
 import {
 	requestedScope,
 	type AuthorizationState,
@@ -59,27 +60,21 @@ export function createApi(config: ResolvedConfig) {
 		const event = getRequestEvent();
 		if (input.signup && !config.signupPDS) error(403, 'Signup is not enabled');
 		const scope = validateScope(input.scope ?? config.scope, config.scope);
-		const currentDid = (await getSignedCookie(
-			event.cookies,
-			COOKIE_DID,
-			config.cookieSecret
-		)) as Did | null;
+		const current = await boundSession(event.cookies, config);
+		const currentDid = current?.did ?? null;
 		const identifier = input.handle ?? currentDid;
 		if (!input.signup && !identifier) error(400, 'A handle is required when signed out');
 		if (upgrade && (!currentDid || identifier !== currentDid))
 			error(401, 'Sign in before requesting permissions');
 		const sessionId = upgrade
 			? await clientRequestLock(config)(`oauth-session-${currentDid}`, async () => {
-				const store = config.resolveSessions();
-				const stored = await store.get(currentDid!) as SessionWithHistory | undefined;
-				if (!stored) error(401, 'Sign in before requesting permissions');
-				if (stored.svelteAtprotoSessionId) return stored.svelteAtprotoSessionId;
-				// Legacy sessions can gain a generation without claiming known scope history.
-				const id = crypto.randomUUID();
-				await store.set(currentDid!, { ...stored, svelteAtprotoSessionId: id } as SessionWithHistory);
-				return id;
+				const stored = await config.resolveSessions().get(currentDid!) as SessionWithHistory | undefined;
+				if (!current || stored?.svelteAtprotoSessionId !== current.sessionId)
+					error(401, 'Sign in before requesting permissions');
+				return current.sessionId;
 			})
-			: undefined;
+			: crypto.randomUUID();
+		const browserBinding = createBrowserBinding();
 		const flow: AuthorizationState = {
 			kind: 'svelte-atproto/authorization',
 			version: 1,
@@ -89,19 +84,21 @@ export function createApi(config: ResolvedConfig) {
 				!input.signup && (!input.handle || upgrade) ? (currentDid ?? undefined) : undefined,
 			upgrade,
 			sessionId,
+			browserBindingHash: await bindingHash(browserBinding),
 			...details
 		};
 		const oauth = createOAuthClient(config);
 		const target = input.signup
 			? ({ type: 'pds', serviceUrl: config.signupPDS! } as const)
 			: ({ type: 'account', identifier: identifier as ActorIdentifier } as const);
-		const { url } = await oauth.authorize({
+		const { url, stateId } = await oauth.authorize({
 			target,
 			scope: scope.join(' '),
 			state: flow,
 			prompt: input.signup ? 'create' : undefined
 		});
 		config.identity.network?.assertUrl(url);
+		setFlowCookie(event.cookies, stateId, browserBinding, config.dev);
 		return { url: url.toString() };
 	}
 
@@ -132,8 +129,12 @@ export function createApi(config: ResolvedConfig) {
 	async function getPermissions(options: { refresh?: boolean } = {}): Promise<PermissionSnapshot> {
 		const { did, session } = getSession();
 		if (!did || !session) return { did: null, requestedScope: null, grantedScope: [] };
+		const identity = await boundSession(getRequestEvent().cookies, config);
+		if (!identity || identity.did !== did) return { did: null, requestedScope: null, grantedScope: [] };
 		const token = await session.getTokenInfo(options.refresh ? true : 'auto');
 		const stored = (await config.resolveSessions().get(did)) as SessionWithHistory | undefined;
+		if (stored?.svelteAtprotoSessionId !== identity.sessionId)
+			return { did: null, requestedScope: null, grantedScope: [] };
 		return {
 			did,
 			requestedScope: requestedScope(stored),
@@ -181,20 +182,20 @@ export function createApi(config: ResolvedConfig) {
 
 	async function logout(): Promise<{ ok: true }> {
 		const event = getRequestEvent();
-		const did = (await getSignedCookie(
-			event.cookies,
-			COOKIE_DID,
-			config.cookieSecret
-		)) as Did | null;
-		if (did) {
+		const identity = await readSessionCookie(event.cookies, config);
+		const did = identity?.did;
+		if (identity && did) {
 			try {
 				await clientRequestLock(config)(`oauth-session-${did}`, async () => {
+					const stored = await config.resolveSessions().get(did) as SessionWithHistory | undefined;
+					if (stored?.svelteAtprotoSessionId !== identity.sessionId) return;
+					const bound = sessionBoundConfig(config, identity);
 					try {
 						// Hold the lock through deletion; the SDK's nested read must not reacquire it.
-						await createOAuthClient(config, undefined, (_name, operation) => operation()).revoke(did);
+						await createOAuthClient(bound, undefined, (_name, operation) => operation()).revoke(did);
 					} finally {
 						// Even failed remote revocation must invalidate local pending upgrades.
-						await config.resolveSessions().delete(did);
+						await bound.resolveSessions().delete(did);
 					}
 				});
 			} catch {

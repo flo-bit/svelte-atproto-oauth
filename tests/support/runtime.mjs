@@ -25,7 +25,8 @@ export function cookies() {
 		get: (k) => values.get(k),
 		set: (k, v) => values.set(k, v),
 		delete: (k) => values.delete(k),
-		getAll: () => [...values].map(([name, value]) => ({ name, value }))
+		getAll: () => [...values].map(([name, value]) => ({ name, value })),
+		serialize: (name, value) => `${name}=${encodeURIComponent(value)}; Path=/`
 	};
 }
 export function event(path = '/') {

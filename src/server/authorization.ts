@@ -26,8 +26,10 @@ export interface AuthorizationState {
 	returnTo?: string;
 	expectedDid?: Did;
 	upgrade: boolean;
-	/** Binds an upgrade to the login that initiated it, not just to its DID. */
+	/** New login's generation, or the existing generation for a permission upgrade. */
 	sessionId?: string;
+	/** Hash of a per-flow secret held only in the initiating browser's HttpOnly cookie. */
+	browserBindingHash?: string;
 	additionalScope?: string[];
 	previousGrant?: string[];
 	requirements?: readonly Capability[];
@@ -75,8 +77,14 @@ export function authorizationSessions(
 	flow?: AuthorizationState | null,
 	lock?: RequestLock
 ): Store<Did, StoredSession> {
+	const snapshots = new Map<Did, SessionWithHistory>();
 	return {
-		get: (did) => store.get(did),
+		async get(did) {
+			const session = await store.get(did) as SessionWithHistory | undefined;
+			if (session) snapshots.set(did, session);
+			else snapshots.delete(did);
+			return session;
+		},
 		delete: (did) => store.delete(did),
 		clear: () => store.clear(),
 		async set(did, session) {
@@ -85,9 +93,10 @@ export function authorizationSessions(
 				try {
 					previous = (await store.get(did)) as SessionWithHistory | undefined;
 				} catch (e) {
-					// A refresh has already spent the old refresh token, and a failed set makes the SDK
-					// revoke the new one. Losing history (recoverable via previousScope) is the lesser harm.
+					// A refresh has spent the old refresh token. Preserve the metadata from the
+					// SDK's last successful read if the redundant history lookup fails.
 					if (flow !== undefined) throw e;
+					previous = snapshots.get(did);
 				}
 				if (flow) {
 					if (flow.expectedDid && did !== flow.expectedDid)
@@ -113,7 +122,7 @@ export function authorizationSessions(
 					await store.set(did, {
 						...session,
 						svelteAtproto: { version: 1, requestedScope: flow.requestedScope },
-						svelteAtprotoSessionId: flow.upgrade ? flow.sessionId! : crypto.randomUUID()
+						svelteAtprotoSessionId: flow.sessionId ?? crypto.randomUUID()
 					} as SessionWithHistory);
 				} else if (flow === null) {
 					// Legacy in-flight callback: its original request is unknown, unlike a refresh.
