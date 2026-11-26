@@ -15,9 +15,13 @@ export type Collection = `${string}.${string}.${string}`;
 export type CacheStore = Store<string, any>;
 export type CacheOption = CacheStore | (() => CacheStore | undefined | null);
 
-function resolveCache(cache: CacheOption | undefined): CacheStore | undefined {
+export function resolveCache(cache: CacheOption | undefined): CacheStore | undefined {
 	if (!cache) return undefined;
 	return typeof cache === 'function' ? (cache() ?? undefined) : cache;
+}
+
+function isMissingBindingError(e: unknown): boolean {
+	return e instanceof Error && e.name === 'CloudflareKVBindingError';
 }
 
 export async function readThroughCache<T>(
@@ -25,13 +29,18 @@ export async function readThroughCache<T>(
 	key: string,
 	load: () => Promise<T | undefined>
 ): Promise<T | undefined> {
-	const store = resolveCache(cache);
+	let store = resolveCache(cache);
 	if (store) {
 		try {
 			const hit = (await store.get(key)) as T | undefined;
 			if (hit !== undefined) return hit;
 		} catch (e) {
-			console.error('[atproto-oauth] cache get failed:', e);
+			if (isMissingBindingError(e)) {
+				// cloudflareKV already logged the missing binding once; skip the doomed write too.
+				store = undefined;
+			} else {
+				console.error('[atproto-oauth] cache get failed:', e);
+			}
 		}
 	}
 
@@ -42,7 +51,9 @@ export async function readThroughCache<T>(
 		// `void` synchronously rather than a Promise. Wrap with `Promise.resolve`
 		// to handle both, fire-and-forget so the response isn't blocked on cache writes.
 		Promise.resolve(store.set(key, value)).catch((e: unknown) => {
-			console.error('[atproto-oauth] cache set failed:', e);
+			if (!isMissingBindingError(e)) {
+				console.error('[atproto-oauth] cache set failed:', e);
+			}
 		});
 	}
 

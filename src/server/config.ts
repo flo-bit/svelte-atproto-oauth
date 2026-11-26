@@ -5,7 +5,7 @@ import {
 	type StoredState
 } from '@atcute/oauth-node-client';
 import type { Did } from '@atcute/lexicons';
-import { dev } from '$app/env';
+import { building, dev } from '$app/env';
 import { normalizeScope, validateScope } from '../permissions/index.js';
 import { localRequestLock, type RequestLock } from './lock.js';
 import { createActorResolver, networkFetch, type IdentityOptions } from '../network/index.js';
@@ -158,7 +158,7 @@ function asFactory<S extends AnyStore>(
 		return () => {
 			const store = fn();
 			if (store) return store;
-			if (dev) return fallback;
+			if (dev || building) return fallback;
 			const message = `atproto-oauth: ${label} store factory returned undefined outside dev`;
 			console.error(`[atproto-oauth] ${message}`);
 			throw new Error(message);

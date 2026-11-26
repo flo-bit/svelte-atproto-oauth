@@ -1,5 +1,5 @@
 ---
-"@svelte-atproto/oauth": patch
+"@svelte-atproto/oauth": minor
 ---
 
 Harden server OAuth against login CSRF and replay of old identity cookies.

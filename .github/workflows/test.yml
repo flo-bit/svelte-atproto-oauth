@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        kit: [2, 3]
+        kit: ['2.63.0', '2', '3']
     steps:
       - uses: actions/checkout@v7
       - uses: pnpm/action-setup@v6
@@ -26,6 +26,8 @@ jobs:
           node-version: 24
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      - if: matrix.kit == 3
+      - if: matrix.kit == '2.63.0'
+        run: pnpm add -Dw '@sveltejs/kit@2.63.0'
+      - if: matrix.kit == '3'
         run: pnpm add -Dw '@sveltejs/kit@^3.0.0'
       - run: pnpm test

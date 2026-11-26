@@ -210,7 +210,7 @@ test('outside dev: missing named binding logs once and rejects with CloudflareKV
 	}
 }));
 
-test('prerender/build: throwing cloudflare:workers env proxy does not crash factory creation', withEnvState(async () => {
+test('prerender/build: building skips KV bindings cleanly with no errors or log noise', withEnvState(async () => {
 	setSvelteEnv({ dev: false, building: true });
 	globalThis.__testEnableWorkersModule = true;
 	globalThis.__testWorkersEnv = 'throw';
@@ -224,11 +224,78 @@ test('prerender/build: throwing cloudflare:workers env proxy does not crash fact
 	const origError = console.error;
 	console.error = (...args) => errors.push(args.join(' '));
 	try {
+		const { cloudflareKV } = await freshCloudflareModule();
+		assert.equal(cloudflareKV('PROFILE_CACHE')(), undefined);
+
+		let loads = 0;
+		const val = await readThroughCache(cloudflareKV('PROFILE_CACHE'), 'k', async () => {
+			loads++;
+			return { ok: true };
+		});
+		assert.deepEqual(val, { ok: true });
+		assert.equal(loads, 1);
+		assert.equal(errors.length, 0);
+	} finally {
+		console.error = origError;
+	}
+}));
+
+test('runtime throwing cloudflare:workers env proxy rejects with CloudflareKVBindingError (not raw proxy error)', withEnvState(async () => {
+	setSvelteEnv({ dev: false, building: false });
+	globalThis.__testEnableWorkersModule = true;
+	globalThis.__testWorkersEnv = 'throw';
+	globalThis.authTest = {
+		get event() {
+			throw new Error('no request event');
+		}
+	};
+
+	const errors = [];
+	const origError = console.error;
+	console.error = (...args) => errors.push(args.join(' '));
+	try {
 		const { cloudflareKV, CloudflareKVBindingError } = await freshCloudflareModule();
 		const factory = cloudflareKV('OAUTH_SESSIONS');
 		assert.equal(typeof factory, 'function');
 		const store = factory();
 		await assert.rejects(store.get('k'), CloudflareKVBindingError);
+		assert.equal(errors.length, 1);
+	} finally {
+		console.error = origError;
+	}
+}));
+
+test('missing cache binding outside dev logs once without per-call or per-profile spam', withEnvState(async () => {
+	setSvelteEnv({ dev: false, building: false });
+	globalThis.authTest = { event: event() };
+	globalThis.__sveltekit_cloudflare_platform = undefined;
+	globalThis.__testEnableWorkersModule = false;
+
+	const errors = [];
+	const origError = console.error;
+	console.error = (...args) => errors.push(args.join(' '));
+	try {
+		const { cloudflareKV } = await freshCloudflareModule();
+		const val = await readThroughCache(cloudflareKV('MISSING_CACHE'), 'k', async () => ({ v: 1 }));
+		assert.deepEqual(val, { v: 1 });
+
+		const did2 = 'did:plc:bbbbbbbbbbbbbbbbbbbbbbbb';
+		const profiles = await loadBskyProfiles([DID, did2], {
+			cache: cloudflareKV('MISSING_CACHE'),
+			fetch: async () =>
+				Response.json({
+					profiles: [
+						{ did: DID, handle: 'alice.test' },
+						{ did: did2, handle: 'bob.test' }
+					]
+				})
+		});
+		assert.equal(profiles[DID]?.handle, 'alice.test');
+		assert.equal(profiles[did2]?.handle, 'bob.test');
+		await new Promise((r) => setTimeout(r, 10));
+
+		assert.equal(errors.length, 1, `Expected single warning, got:\n${errors.join('\n')}`);
+		assert.match(errors[0], /MISSING_CACHE/);
 	} finally {
 		console.error = origError;
 	}

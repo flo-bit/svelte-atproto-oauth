@@ -209,3 +209,46 @@ test('storage outages fail closed without destroying a valid cookie or session',
 	ctx.sessions.get = get;
 	assert.equal((await restoreSession(ctx.t.event, ctx.config)).did, DID);
 });
+
+test('stale eventually-consistent generation read after re-login preserves the fresh cookie', async () => {
+	const ctx = setup();
+	await login(ctx);
+	const oldRecord = structuredClone(ctx.sessions.data.get(DID));
+	const freshCookie = await login(ctx);
+	const freshRecord = structuredClone(ctx.sessions.data.get(DID));
+	assert.notEqual(oldRecord.svelteAtprotoSessionId, freshRecord.svelteAtprotoSessionId);
+
+	// Simulate an edge pop returning the previous generation briefly after re-login.
+	ctx.sessions.data.set(DID, oldRecord);
+	assert.equal((await restoreSession(ctx.t.event, ctx.config)).did, null);
+	assert.equal(
+		ctx.t.event.cookies.get('did'),
+		freshCookie,
+		'fresh cookie must survive a stale generation read'
+	);
+
+	// Once storage converges to the new generation, the same cookie restores cleanly.
+	ctx.sessions.data.set(DID, freshRecord);
+	assert.equal((await restoreSession(ctx.t.event, ctx.config)).did, DID);
+});
+
+test('repeated login starts prune oldest flow cookies past the cap', async () => {
+	const ctx = setup();
+	const started = [];
+	for (let i = 0; i < 7; i++) {
+		started.push(await begin(ctx));
+	}
+	const remaining = ctx.t.event.cookies
+		.getAll()
+		.map((c) => c.name)
+		.filter((n) => n.startsWith('atproto_oauth_'));
+	assert.equal(remaining.length, 5);
+	for (const stale of started.slice(0, 2)) {
+		assert.equal(ctx.t.event.cookies.get(flowCookieName(stale, ctx.config.dev)), undefined);
+	}
+	for (const active of started.slice(2)) {
+		assert.ok(ctx.t.event.cookies.get(flowCookieName(active, ctx.config.dev)));
+	}
+	// Newest flow still completes cleanly.
+	assert.equal(await finish(ctx, started.at(-1)), '/');
+});

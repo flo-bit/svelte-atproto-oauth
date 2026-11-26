@@ -5,6 +5,7 @@ import type { Did } from '@atcute/lexicons';
 import {
 	describeRepo,
 	readThroughCache,
+	resolveCache,
 	type CacheOption,
 	type LoadMiniDocOptions
 } from '../helper/index.js';
@@ -84,17 +85,21 @@ export async function loadBskyProfiles(
 	const result: Record<string, BskyProfile | undefined> = {};
 	if (dids.length === 0) return result;
 
-	const cache = typeof options.cache === 'function' ? (options.cache() ?? undefined) : options.cache;
+	let cache = resolveCache(options.cache);
 	const toFetch: Did[] = [];
 
 	if (cache) {
+		const activeCache = cache;
 		await Promise.all(
 			dids.map(async (did) => {
 				try {
-					const hit = (await cache.get(networkCacheKey(options, did, 'bsky-profile'))) as BskyProfile | undefined;
+					const hit = (await activeCache.get(networkCacheKey(options, did, 'bsky-profile'))) as BskyProfile | undefined;
 					if (hit !== undefined) result[did] = hit;
 					else toFetch.push(did);
-				} catch {
+				} catch (e) {
+					if (e instanceof Error && e.name === 'CloudflareKVBindingError') {
+						cache = undefined;
+					}
 					toFetch.push(did);
 				}
 			})

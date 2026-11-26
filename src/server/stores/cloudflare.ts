@@ -1,5 +1,5 @@
 import type { Store } from '@atcute/oauth-node-client';
-import { dev } from '$app/env';
+import { building, dev } from '$app/env';
 import { getRequestEvent } from '$app/server';
 
 /**
@@ -99,6 +99,8 @@ function fromPlatformProxy(bindingName: string): KVNamespaceLike | undefined {
 
 function loadWorkersEnv(): Promise<void> {
 	if (!workersEnvPromise) {
+		// Built-in `cloudflare:workers` availability is fixed for the runtime lifetime,
+		// so caching both hits and misses avoids repeating doomed dynamic imports.
 		workersEnvPromise = (
 			import(/* @vite-ignore */ WORKERS_MODULE) as Promise<{ env?: EnvRecord }>
 		).then(
@@ -232,7 +234,7 @@ export function cloudflareKV<K extends string, V>(
 		return () => {
 			const ns = lookupBindingSync(arg);
 			if (ns) return new CloudflareKVStore<K, V>(ns, opts.ttl);
-			if (dev) return undefined;
+			if (dev || building) return undefined;
 			return new LazyCloudflareKVStore<K, V>(arg, opts.ttl);
 		};
 	}

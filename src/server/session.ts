@@ -12,7 +12,7 @@ import { createOAuthClient } from './oauth.js';
 import { getSignedCookie } from './cookie.js';
 import { clearAuthCookies, COOKIE_DID, COOKIE_SCOPE } from './cookies.js';
 import type { ResolvedConfig } from './config.js';
-import { migrateRequestedScope } from './authorization.js';
+import { migrateRequestedScope, type SessionWithHistory } from './authorization.js';
 import { readSessionCookie, sessionBoundConfig } from './session-cookie.js';
 import { clientRequestLock } from './lock.js';
 
@@ -70,18 +70,28 @@ export async function restoreSession(
 			e instanceof TokenRefreshError ||
 			e instanceof AuthMethodUnsatisfiableError;
 
+		let otherGeneration = false;
 		if (gone) {
 			// The SDK treats a failed store read as a missing session. Verify deletion
 			// before clearing identity cookies; an adapter outage is not revocation.
+			// Also keep the cookie when another valid generation is present so an
+			// eventually-consistent stale KV read after re-login does not wipe the new cookie.
 			try {
-				gone = (await bound.resolveSessions().get(did)) === undefined;
+				const raw = (await config.resolveSessions().get(did)) as SessionWithHistory | undefined;
+				otherGeneration =
+					typeof raw?.svelteAtprotoSessionId === 'string' &&
+					raw.svelteAtprotoSessionId.length > 0 &&
+					raw.svelteAtprotoSessionId !== identity.sessionId;
+				gone = !otherGeneration && raw?.svelteAtprotoSessionId !== identity.sessionId;
 			} catch {
 				gone = false;
 			}
 		}
 		if (gone) clearAuthCookies(event.cookies);
 		// Error messages can carry upstream URLs or tokens; the class name alone is safe to log.
-		else console.warn(`atproto-oauth: session restoration temporarily failed (${errorName(e)})`);
+		else if (!otherGeneration) {
+			console.warn(`atproto-oauth: session restoration temporarily failed (${errorName(e)})`);
+		}
 
 		return EMPTY;
 	}

@@ -1,5 +1,5 @@
 ---
-"@svelte-atproto/oauth": patch
+"@svelte-atproto/oauth": minor
 ---
 
 Fix name-based `cloudflareKV('BINDING_NAME')` lookup on SvelteKit 3 / `@sveltejs/adapter-cloudflare` 8 and stop using deprecated `$app/environment`.
