@@ -65,4 +65,7 @@ test('client helper rejects malformed endpoint responses and HTTP errors', async
 		requestPermissions('repo:app.example.post'),
 		/invalid_authorization_request/
 	);
+	globalThis.fetch = async () =>
+		Response.json({ message: 'Unable to start authorization', code: 'invalid_scope' }, { status: 400 });
+	await assert.rejects(login('test.example.com'), (e) => e.code === 'invalid_scope');
 });

@@ -66,8 +66,15 @@ async function startOauthFlow(
 		body: JSON.stringify(body)
 	});
 	if (!res.ok) {
-		const err = (await res.json().catch(() => ({}))) as { message?: string; error?: string };
-		throw new Error(err.message ?? err.error ?? `Login failed (${res.status})`);
+		const err = (await res.json().catch(() => ({}))) as {
+			message?: string;
+			error?: string;
+			code?: string;
+		};
+		// `code` is the authorization server's OAuth error (for example `invalid_scope`), when it gave one.
+		throw Object.assign(new Error(err.message ?? err.error ?? `Login failed (${res.status})`), {
+			code: typeof err.code === 'string' ? err.code : undefined
+		});
 	}
 	const data = (await res.json()) as { url?: string | null };
 	if (data.url === null) return null;

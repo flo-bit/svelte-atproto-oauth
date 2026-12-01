@@ -139,6 +139,8 @@ export function nodeRuntime() {
 				)
 			: new URLSearchParams(text);
 		t.requests.push({ path, body, headers: request.headers });
+		if (path === '/par' && t.parError)
+			return Response.json({ error: t.parError, error_description: 'TEST-ONLY secret detail' }, { status: 400 });
 		if (path === '/par')
 			return Response.json({ request_uri: `urn:scripted:${t.requests.length}`, expires_in: 600 });
 		if (path === '/revoke') return new Response(null, { status: 200 });

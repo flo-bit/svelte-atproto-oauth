@@ -158,7 +158,7 @@ for (const returnTo of ['/a/..//evil.example', '/%2e%2e//evil.example', '/a/%2E%
 			const location = await callback(ctx, 'atproto', {
 				error: outcome === 'auth_denied' ? 'access_denied' : undefined
 			});
-			assert.equal(location, `/?error=${outcome}`);
+			assert.equal(location, `/?error=${outcome}${outcome === 'auth_denied' ? '&error_code=access_denied' : ''}`);
 			assert.equal(new URL(location, 'https://client.example.com').origin, 'https://client.example.com');
 		});
 	}
@@ -171,13 +171,58 @@ test('callback error redirects preserve local encoded paths, queries, and fragme
 	});
 	assert.equal(
 		await callback(ctx, '', { error: 'access_denied' }),
-		'/team/%F0%9F%8C%B1?draft=hello+world&error=auth_denied#step%202'
+		'/team/%F0%9F%8C%B1?draft=hello+world&error=auth_denied&error_code=access_denied#step%202'
 	);
 });
 test('legacy callback error return cookies cannot normalize into external redirects', async () => {
 	const ctx = setup();
 	ctx.t.event.cookies.set('oauth_return_to', '/a/..//evil.example');
 	assert.equal(await callback(ctx, '', { stateId: 'unknown', error: 'access_denied' }), '/?error=auth_failed');
+});
+test('callback passes the authorization server error code through, never its description', async () => {
+	const ctx = setup();
+	await ctx.auth.api.startLogin({ handle: 'test.example.com', scope: 'atproto', returnTo: '/login?x=1' });
+	const stateId = [...ctx.states.data.keys()].at(-1);
+	ctx.t.event.url = new URL(
+		`https://client.example.com/oauth/callback?state=${stateId}&iss=https://as.example.com&error=invalid_scope&error_description=TEST-ONLY%20detail`
+	);
+	const location = await ctx.auth.handlers.callback(ctx.t.event).catch((e) => e.location);
+	assert.equal(location, '/login?x=1&error=auth_failed&error_code=invalid_scope');
+	await ctx.auth.api.startLogin({ handle: 'test.example.com', scope: 'atproto' });
+	assert.equal(
+		await callback(ctx, '', { error: 'access_denied' }),
+		'/?error=auth_denied&error_code=access_denied'
+	);
+	// Not a code: free text, markup or an over-long value is dropped.
+	for (const bad of ['Invalid Scope', '<script>', 'a'.repeat(65)]) {
+		await ctx.auth.api.startLogin({ handle: 'test.example.com', scope: 'atproto' });
+		assert.equal(await callback(ctx, '', { error: bad }), '/?error=auth_failed');
+	}
+	// A failure on our side (no error from the authorization server) has no code.
+	await ctx.auth.api.startLogin({ handle: 'test.example.com', scope: 'atproto' });
+	ctx.t.tokenError = true;
+	assert.equal(await callback(ctx, 'atproto'), '/?error=auth_failed');
+});
+test('a rejected authorization request reports the error code to startLogin and the login endpoint', async () => {
+	const ctx = setup();
+	ctx.t.parError = 'invalid_scope';
+	await assert.rejects(
+		ctx.auth.api.startLogin({ handle: 'test.example.com', scope: 'atproto' }),
+		(e) => {
+			assert.equal(e.status, 400);
+			assert.deepEqual(e.body, { message: 'Unable to start authorization', code: 'invalid_scope' });
+			return true;
+		}
+	);
+	ctx.t.parError = undefined;
+	ctx.t.fetch = async () => { throw new Error('SCRIPTED NETWORK OUTAGE'); };
+	await assert.rejects(
+		ctx.auth.api.startLogin({ handle: 'test.example.com', scope: 'atproto' }),
+		(e) => {
+			assert.deepEqual(e.body, { message: 'Unable to start authorization' });
+			return true;
+		}
+	);
 });
 test('missing concrete permission-set requirements are reported even if the include was requested', async () => {
 	const ctx = setup();
@@ -211,7 +256,7 @@ test('declining an upgrade consumes state and preserves the existing session', a
 	await ctx.auth.api.requestPermissions({ scope: POST, returnTo: '/compose?draft=1' });
 	assert.equal(
 		await callback(ctx, '', { error: 'access_denied' }),
-		'/compose?draft=1&error=auth_denied'
+		'/compose?draft=1&error=auth_denied&error_code=access_denied'
 	);
 	assert.equal(ctx.sessions.data.get(DID), before);
 	assert.equal((await restore(ctx)).did, DID);

@@ -2,7 +2,7 @@ import { error, isHttpError } from '@sveltejs/kit';
 import { getRequestEvent } from '$app/server';
 import type { ActorIdentifier, Did } from '@atcute/lexicons';
 import type { Client } from '@atcute/client';
-import type { OAuthSession } from '@atcute/oauth-node-client';
+import { OAuthResponseError, type OAuthSession } from '@atcute/oauth-node-client';
 import { createOAuthClient } from './oauth.js';
 import { clearAuthCookies } from './cookies.js';
 import { boundSession, readSessionCookie, sessionBoundConfig } from './session-cookie.js';
@@ -25,6 +25,7 @@ import {
 } from '../permissions/index.js';
 import type { ResolvedConfig } from './config.js';
 import { clientRequestLock } from './lock.js';
+import { oauthErrorCode } from './error-code.js';
 
 export interface CurrentSession {
 	did: Did | null;
@@ -49,6 +50,13 @@ export interface PermissionInput {
 	requirements?: readonly Capability[];
 	/** Explicit recovery for legacy sessions whose original request cannot be reconstructed. */
 	previousScope?: Scope;
+}
+
+/** Upstream errors may contain an authorization URL or token: expose the error code only. */
+function authorizationStartFailed(e: unknown): never {
+	if (isHttpError(e)) throw e;
+	const code = e instanceof OAuthResponseError ? oauthErrorCode(e.error) : undefined;
+	error(400, { message: 'Unable to start authorization', ...(code ? { code } : {}) } as App.Error);
 }
 
 export function createApi(config: ResolvedConfig) {
@@ -111,9 +119,7 @@ export function createApi(config: ResolvedConfig) {
 		try {
 			return await authorize(input);
 		} catch (e) {
-			if (isHttpError(e)) throw e;
-			// Never expose an upstream error containing an authorization URL or token.
-			error(400, 'Unable to start authorization');
+			authorizationStartFailed(e);
 		}
 	}
 
@@ -174,9 +180,7 @@ export function createApi(config: ResolvedConfig) {
 				requirements: input.requirements
 			});
 		} catch (e) {
-			if (isHttpError(e)) throw e;
-			// Same as startLogin: upstream errors may contain an authorization URL or token.
-			error(400, 'Unable to start authorization');
+			authorizationStartFailed(e);
 		}
 	}
 
