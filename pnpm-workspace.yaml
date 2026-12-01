@@ -1,2 +1,9 @@
 packages:
   - .
+# Platform binaries come from optional dependencies; their install scripts are not needed.
+allowBuilds:
+  esbuild: false
+  workerd: false
+ignoredBuiltDependencies:
+  - esbuild
+  - workerd
