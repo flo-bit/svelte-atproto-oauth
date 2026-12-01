@@ -18,6 +18,55 @@ export function memoryStore() {
 		clear: async () => data.clear()
 	};
 }
+/**
+ * The Durable Object store, running in this process, with the `data` view the suites use to
+ * inspect and edit stored sessions. Storage hands out its objects by reference for that purpose.
+ */
+export async function durableStore() {
+	const { durableSessions, localSessionNamespace } = await import('../../src/server/stores/durable.ts');
+	const objects = new Map();
+	const state = (did) => objects.get(did)?.get('state');
+	const namespace = localSessionNamespace((name) => {
+		const values = new Map();
+		objects.set(name, values);
+		return {
+			get: async (k) => values.get(k),
+			put: async (k, v) => void values.set(k, v),
+			delete: async (k) => values.delete(k),
+			deleteAll: async () => values.clear()
+		};
+	});
+	const store = durableSessions(() => namespace);
+	const dids = () => [...objects.keys()].filter((did) => state(did)?.session);
+	store.namespace = namespace;
+	/** The stored lease, to inspect or to expire as the passing of time would. */
+	store.leaseOf = (did) => state(did)?.lease;
+	store.data = {
+		get: (did) => state(did)?.session,
+		has: (did) => !!state(did)?.session,
+		// The object's cached state is this same object, so edits in place are seen by it.
+		set(did, session) {
+			namespace.get(did);
+			const current = state(did);
+			if (current) current.session = session;
+			else objects.get(did).set('state', { session });
+		},
+		delete(did) {
+			const current = state(did);
+			if (current) delete current.session;
+		},
+		keys: () => dids()[Symbol.iterator](),
+		get size() {
+			return dids().length;
+		}
+	};
+	return store;
+}
+/** `ATPROTO_TEST_SESSIONS=durable` reruns a suite against the Durable Object store. */
+export const durableMode = process.env.ATPROTO_TEST_SESSIONS === 'durable';
+export async function sessionStore() {
+	return durableMode ? durableStore() : memoryStore();
+}
 export function cookies() {
 	const values = new Map();
 	return {
@@ -98,7 +147,13 @@ export function browserRuntime() {
 	};
 	return t;
 }
+// A session store with its own lock wraps the transport, so the SDK shim's default never applies.
+const realFetch = globalThis.fetch;
+function scriptedGlobalFetch() {
+	globalThis.fetch = (...args) => (globalThis.authTest?.fetch ?? realFetch)(...args);
+}
 export function nodeRuntime() {
+	scriptedGlobalFetch();
 	const t = (globalThis.authTest = {
 		did: DID,
 		requests: [],

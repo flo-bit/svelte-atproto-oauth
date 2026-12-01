@@ -1,7 +1,7 @@
 import './support/register.mjs';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { nodeRuntime, memoryStore, event, DID, OTHER_DID, POST } from './support/runtime.mjs';
+import { nodeRuntime, sessionStore, durableMode, memoryStore, event, DID, OTHER_DID, POST } from './support/runtime.mjs';
 
 const { createAtprotoAuth } = await import('../src/server/index.ts');
 const { resolveConfig } = await import('../src/server/config.ts');
@@ -11,9 +11,9 @@ const { readSessionCookie } = await import('../src/server/session-cookie.ts');
 const { flowCookieName } = await import('../src/server/flow-cookie.ts');
 const secret = 'TEST-ONLY-cookie-secret';
 
-function setup() {
+async function setup() {
 	const t = nodeRuntime();
-	const sessions = memoryStore(), states = memoryStore();
+	const sessions = await sessionStore(), states = memoryStore();
 	const input = { cookieSecret: secret, sessions, states,
 		scope: ['atproto', POST], signupPDS: 'https://pds.example.com' };
 	const config = resolveConfig(input);
@@ -49,7 +49,7 @@ function tokenExchanges(ctx) {
 
 for (const error of [undefined, 'access_denied']) {
 	test(`a valid callback URL cannot sign in another browser (${error ?? 'success'})`, async () => {
-		const ctx = setup();
+		const ctx = await setup();
 		const id = await begin(ctx, { returnTo: '/attacker-selected' });
 		const victim = event();
 		assert.equal(await finish(ctx, id, victim, error), '/?error=auth_failed');
@@ -62,7 +62,7 @@ for (const error of [undefined, 'access_denied']) {
 }
 
 test('a foreign callback cannot replace an already signed-in victim', async () => {
-	const ctx = setup();
+	const ctx = await setup();
 	ctx.t.did = OTHER_DID;
 	const victimCookie = await login(ctx);
 	const victim = event();
@@ -79,7 +79,7 @@ test('a foreign callback cannot replace an already signed-in victim', async () =
 
 for (const corruption of ['missing', 'wrong', 'other-flow', 'expired-state', 'legacy']) {
 	test(`callback rejects ${corruption} browser binding before exchanging tokens`, async () => {
-		const ctx = setup();
+		const ctx = await setup();
 		const id = await begin(ctx);
 		const name = flowCookieName(id, ctx.config.dev);
 		if (corruption === 'missing') ctx.t.event.cookies.delete(name);
@@ -97,7 +97,7 @@ for (const corruption of ['missing', 'wrong', 'other-flow', 'expired-state', 'le
 }
 
 test('binding secrets stay out of OAuth state and URLs; callbacks clean up only their own cookie', async () => {
-	const ctx = setup();
+	const ctx = await setup();
 	const first = await begin(ctx);
 	const name = flowCookieName(first, ctx.config.dev);
 	const binding = ctx.t.event.cookies.get(name);
@@ -111,7 +111,7 @@ test('binding secrets stay out of OAuth state and URLs; callbacks clean up only 
 });
 
 test('signup is browser-bound too', async () => {
-	const ctx = setup();
+	const ctx = await setup();
 	const id = await begin(ctx, { signup: true });
 	assert.equal(await finish(ctx, id, event()), '/?error=auth_failed');
 	assert.equal(await finish(ctx, id), '/');
@@ -124,7 +124,7 @@ test('cookie naming rejects unchecked input and uses __Host- in production', () 
 });
 
 test('copied session cookies do not revive after logout and a new login', async () => {
-	const ctx = setup();
+	const ctx = await setup();
 	const stolen = await login(ctx);
 	const oldIdentity = await readSessionCookie(ctx.t.event.cookies, ctx.config);
 	await ctx.auth.api.logout();
@@ -141,7 +141,7 @@ test('copied session cookies do not revive after logout and a new login', async 
 });
 
 test('new login invalidates the previous cookie even without explicit logout', async () => {
-	const ctx = setup();
+	const ctx = await setup();
 	const stolen = await login(ctx);
 	await login(ctx);
 	const attacker = event();
@@ -150,7 +150,7 @@ test('new login invalidates the previous cookie even without explicit logout', a
 });
 
 test('a stale cookie cannot log out a replacement session or request an upgrade', async () => {
-	const ctx = setup();
+	const ctx = await setup();
 	const stolen = await login(ctx);
 	await login(ctx);
 	const replacementBrowser = ctx.t.event;
@@ -167,7 +167,7 @@ test('a stale cookie cannot log out a replacement session or request an upgrade'
 });
 
 test('a restored SDK session remains generation-bound on subsequent token reads', async () => {
-	const ctx = setup();
+	const ctx = await setup();
 	await login(ctx);
 	const oldSession = ctx.t.event.locals.session;
 	await login(ctx);
@@ -178,7 +178,7 @@ test('a restored SDK session remains generation-bound on subsequent token reads'
 
 for (const kind of ['legacy', 'expired', 'tampered', 'missing-generation']) {
 	test(`${kind} session cookies cannot restore or revoke a stored session`, async () => {
-		const ctx = setup();
+		const ctx = await setup();
 		await login(ctx);
 		const browser = ctx.t.event;
 		const stored = ctx.sessions.data.get(DID);
@@ -199,8 +199,8 @@ for (const kind of ['legacy', 'expired', 'tampered', 'missing-generation']) {
 	});
 }
 
-test('storage outages fail closed without destroying a valid cookie or session', async () => {
-	const ctx = setup();
+test('storage outages fail closed without destroying a valid cookie or session', { skip: durableMode && 'replaces store methods; see tests/durable-sessions.mjs' }, async () => {
+	const ctx = await setup();
 	const cookie = await login(ctx);
 	const get = ctx.sessions.get;
 	ctx.sessions.get = async () => { throw new Error('TEST storage unavailable'); };
@@ -211,7 +211,7 @@ test('storage outages fail closed without destroying a valid cookie or session',
 });
 
 test('stale eventually-consistent generation read after re-login preserves the fresh cookie', async () => {
-	const ctx = setup();
+	const ctx = await setup();
 	await login(ctx);
 	const oldRecord = structuredClone(ctx.sessions.data.get(DID));
 	const freshCookie = await login(ctx);
@@ -233,7 +233,7 @@ test('stale eventually-consistent generation read after re-login preserves the f
 });
 
 test('repeated login starts prune oldest flow cookies past the cap', async () => {
-	const ctx = setup();
+	const ctx = await setup();
 	const started = [];
 	for (let i = 0; i < 7; i++) {
 		started.push(await begin(ctx));

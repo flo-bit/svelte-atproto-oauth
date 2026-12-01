@@ -4,6 +4,7 @@ import { isDid } from '@atcute/lexicons/syntax';
 import { getSignedCookie, setSignedCookie } from './cookie.js';
 import { COOKIE_DID, cookieOptions } from './cookies.js';
 import type { ResolvedConfig } from './config.js';
+import type { Store, StoredSession } from '@atcute/oauth-node-client';
 import type { SessionWithHistory } from './authorization.js';
 
 export interface SessionCookie {
@@ -63,31 +64,28 @@ export async function boundSession(
 }
 
 /** Keep the SDK's later reads/refreshes/deletes bound to the restored login too.
- * Callers still need the shared session lock and strongly consistent storage.
+ * Callers still need the session lock and strongly consistent storage.
  */
-export function sessionBoundConfig(config: ResolvedConfig, identity: SessionCookie): ResolvedConfig {
+export function boundStore(
+	store: Store<Did, StoredSession>,
+	identity: SessionCookie
+): Store<Did, StoredSession> {
+	const current = async (did: Did): Promise<SessionWithHistory | undefined> => {
+		if (did !== identity.did || identity.expiresAt <= Date.now()) return undefined;
+		const stored = await store.get(did) as SessionWithHistory | undefined;
+		return stored?.svelteAtprotoSessionId === identity.sessionId ? stored : undefined;
+	};
 	return {
-		...config,
-		resolveSessions: () => {
-			const store = config.resolveSessions();
-			const current = async (did: Did): Promise<SessionWithHistory | undefined> => {
-				if (did !== identity.did || identity.expiresAt <= Date.now()) return undefined;
-				const stored = await store.get(did) as SessionWithHistory | undefined;
-				return stored?.svelteAtprotoSessionId === identity.sessionId ? stored : undefined;
-			};
-			return {
-				get: current,
-				async set(did: Did, session: SessionWithHistory) {
-					if (!(await current(did))) throw new Error('Session generation changed');
-					await store.set(did, { ...session, svelteAtprotoSessionId: identity.sessionId });
-				},
-				async delete(did: Did) {
-					if (await current(did)) await store.delete(did);
-				},
-				async clear() {
-					throw new Error('Cannot clear a session-bound store');
-				}
-			};
+		get: current,
+		async set(did: Did, session: SessionWithHistory) {
+			if (!(await current(did))) throw new Error('Session generation changed');
+			await store.set(did, { ...session, svelteAtprotoSessionId: identity.sessionId } as SessionWithHistory);
+		},
+		async delete(did: Did) {
+			if (await current(did)) await store.delete(did);
+		},
+		async clear() {
+			throw new Error('Cannot clear a session-bound store');
 		}
 	};
 }

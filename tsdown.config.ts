@@ -6,6 +6,7 @@ export default defineConfig({
 		'src/server/stores/memory.ts',
 		'src/server/stores/cloudflare.ts',
 		'src/server/stores/upstash.ts',
+		'src/cloudflare/index.ts',
 		'src/client/index.ts',
 		'src/browser/index.ts',
 		'src/permissions/index.ts',

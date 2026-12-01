@@ -1,4 +1,13 @@
 import type { Store } from '@atcute/oauth-node-client';
+import type { DurableObjectStorageLike } from '../../cloudflare/session-object.js';
+import type { CoordinatedSessionStore } from '../session-lock.js';
+import {
+	durableSessions,
+	isDurableObjectNamespaceLike,
+	localSessionNamespace,
+	type DurableObjectNamespaceLike,
+	type DurableSessionOptions
+} from './durable.js';
 import { building, dev } from '$app/env';
 import { getRequestEvent } from '$app/server';
 
@@ -63,11 +72,15 @@ function isKVNamespaceLike(value: unknown): value is KVNamespaceLike {
 	);
 }
 
-function readBinding(env: EnvRecord | undefined, bindingName: string): KVNamespaceLike | undefined {
+function readBinding<T = KVNamespaceLike>(
+	env: EnvRecord | undefined,
+	bindingName: string,
+	accept: (value: unknown) => value is T = isKVNamespaceLike as (value: unknown) => value is T
+): T | undefined {
 	if (!env) return undefined;
 	try {
 		const value = env[bindingName];
-		return isKVNamespaceLike(value) ? value : undefined;
+		return accept(value) ? value : undefined;
 	} catch {
 		// Adapter virtual modules throw when accessed during prerender/build.
 		return undefined;
@@ -130,9 +143,9 @@ function warnMissingBindingOnce(bindingName: string): void {
 	if (warnedMissingBindings.has(bindingName)) return;
 	warnedMissingBindings.add(bindingName);
 	console.error(
-		`[atproto-oauth] Cloudflare KV binding "${bindingName}" is not available outside dev. ` +
+		`[atproto-oauth] Cloudflare binding "${bindingName}" is not available outside dev. ` +
 			'Add it to wrangler.jsonc and deploy with @sveltejs/adapter-cloudflare, ' +
-			'or pass a KVNamespace directly.'
+			'or pass the binding directly.'
 	);
 }
 
@@ -244,4 +257,127 @@ export function cloudflareKV<K extends string, V>(
 		);
 	}
 	return new CloudflareKVStore<K, V>(arg, opts.ttl);
+}
+
+export class CloudflareDurableObjectBindingError extends Error {
+	readonly bindingName: string;
+
+	constructor(bindingName: string) {
+		super(
+			`atproto-oauth: Durable Object binding "${bindingName}" is not available. ` +
+				'Bind the OAuthSessionStore class in wrangler.jsonc, add its migration, and export ' +
+				'the class from the Worker entry (see the README).'
+		);
+		this.name = 'CloudflareDurableObjectBindingError';
+		this.bindingName = bindingName;
+	}
+}
+
+export interface CloudflareSessionsOptions extends DurableSessionOptions {
+	/**
+	 * Where sessions are kept when the app does not run in workerd (`vite dev`, `vite preview`,
+	 * tests): Wrangler's local bindings cannot run a Durable Object that is defined in the app's
+	 * own Worker. Default: memory. Pass a store such as `cloudflareKV('OAUTH_SESSIONS_DEV')` to
+	 * stay signed in across dev-server restarts. Never used in workerd.
+	 */
+	local?: Store<string, unknown> | (() => Store<string, unknown> | undefined | null);
+}
+
+const inWorkerd = () =>
+	(globalThis as { navigator?: { userAgent?: string } }).navigator?.userAgent ===
+	'Cloudflare-Workers';
+
+// On globalThis so that dev-server module reloads keep the locks and sessions of one process.
+const LOCAL = Symbol.for('svelte-atproto.local-session-namespaces');
+type LocalRegistry = Map<string, DurableObjectNamespaceLike>;
+
+function localNamespace(
+	key: string,
+	local: CloudflareSessionsOptions['local']
+): DurableObjectNamespaceLike {
+	const registry = ((globalThis as Record<symbol, unknown>)[LOCAL] ??= new Map()) as LocalRegistry;
+	let namespace = registry.get(key);
+	if (!namespace) {
+		const persistent = (name: string): DurableObjectStorageLike => {
+			const store = () => (typeof local === 'function' ? local() : local) ?? undefined;
+			const memory = new Map<string, unknown>();
+			const id = `${name}#`;
+			return {
+				async get<T>(k: string) {
+					const backing = store();
+					return (backing ? await backing.get(id + k) : memory.get(k)) as T | undefined;
+				},
+				async put(k, value) {
+					const backing = store();
+					if (backing) await backing.set(id + k, value);
+					else memory.set(k, structuredClone(value));
+				},
+				async delete(k) {
+					const backing = store();
+					if (backing) await backing.delete(id + k);
+					else memory.delete(k);
+					return true;
+				}
+			};
+		};
+		registry.set(key, (namespace = localSessionNamespace(persistent)));
+	}
+	return namespace;
+}
+
+let warnedLocalSessions = false;
+
+/**
+ * Strongly consistent session store with a distributed, fenced refresh lock, backed by the
+ * `OAuthSessionStore` Durable Object (export it from `@svelte-atproto/oauth/cloudflare`).
+ * Use it for `sessions` only; keep `states` in KV.
+ *
+ * - `cloudflareSessions(bindingName)` resolves the binding like `cloudflareKV(name)` does.
+ * - `cloudflareSessions(namespace)` takes a `DurableObjectNamespace` directly.
+ *
+ * Outside workerd (`vite dev`/`preview`) the same logic runs in this process; see `local`.
+ */
+export function cloudflareSessions(
+	binding: string | DurableObjectNamespaceLike,
+	opts: CloudflareSessionsOptions = {}
+): CoordinatedSessionStore {
+	const { local, ...options } = opts;
+	if (typeof binding !== 'string') {
+		if (!isDurableObjectNamespaceLike(binding)) {
+			throw new TypeError(
+				'atproto-oauth: cloudflareSessions() expected a Durable Object namespace or binding name'
+			);
+		}
+		return durableSessions(() => binding, options);
+	}
+	return durableSessions(async () => {
+		if (!inWorkerd()) {
+			if (!dev && !building && !warnedLocalSessions) {
+				warnedLocalSessions = true;
+				console.warn(
+					'[atproto-oauth] cloudflareSessions: not running in workerd, so OAuth sessions are ' +
+						'kept in this process. This is expected for `vite preview` only.'
+				);
+			}
+			return localNamespace(`${binding}:${options.namespace ?? ''}`, local);
+		}
+		const find = (env: EnvRecord | undefined) =>
+			readBinding(env, binding, isDurableObjectNamespaceLike);
+		let platformEnv: EnvRecord | undefined;
+		try {
+			platformEnv = (getRequestEvent().platform as unknown as { env?: EnvRecord } | undefined)?.env;
+		} catch {
+			// Outside a SvelteKit request context.
+		}
+		let namespace = find(platformEnv) ?? find(workersEnv);
+		if (!namespace && !workersEnvLoaded) {
+			await loadWorkersEnv();
+			namespace = find(workersEnv);
+		}
+		if (!namespace) {
+			warnMissingBindingOnce(binding);
+			throw new CloudflareDurableObjectBindingError(binding);
+		}
+		return namespace;
+	}, options);
 }

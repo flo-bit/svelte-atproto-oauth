@@ -13,8 +13,8 @@ import { getSignedCookie } from './cookie.js';
 import { clearAuthCookies, COOKIE_DID, COOKIE_SCOPE } from './cookies.js';
 import type { ResolvedConfig } from './config.js';
 import { migrateRequestedScope, type SessionWithHistory } from './authorization.js';
-import { readSessionCookie, sessionBoundConfig } from './session-cookie.js';
-import { clientRequestLock } from './lock.js';
+import { boundStore, readSessionCookie } from './session-cookie.js';
+import { txStore, withSession } from './session-lock.js';
 
 export interface SessionLocals {
 	session: OAuthSession | null;
@@ -38,17 +38,16 @@ export async function restoreSession(
 		return EMPTY;
 	}
 	const { did } = identity;
-	const bound = sessionBoundConfig(config, identity);
 
 	try {
-		const oauth = createOAuthClient(bound);
+		const oauth = createOAuthClient(config, undefined, undefined, { identity });
 		const session = await oauth.restore(did);
 		const savedScope = await getSignedCookie(event.cookies, COOKIE_SCOPE, config.cookieSecret);
 		if (savedScope !== null) {
 			// Best effort only: bookkeeping failure must not invalidate an otherwise valid login.
 			try {
-				await clientRequestLock(config)(`oauth-session-${did}`, () =>
-					migrateRequestedScope(bound.resolveSessions(), did, savedScope)
+				await withSession(config, did, (tx) =>
+					migrateRequestedScope(boundStore(txStore(did, tx), identity), did, savedScope)
 				);
 				event.cookies.delete(COOKIE_SCOPE, { path: '/' });
 			} catch {
