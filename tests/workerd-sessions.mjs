@@ -180,7 +180,7 @@ test('vite dev: the store works from Node on the platform proxy’s D1 binding',
 		assert.equal((await get(b, '/row')).row.issuer, 'https://as.example.com');
 		await store.delete(DID);
 		assert.equal((await get(b, '/row')).row, null);
-		await assert.rejects(cloudflareD1Sessions(env.OAUTH_DB.withSession()).get(DID), /withSession/);
+		assert.throws(() => cloudflareD1Sessions(env.OAUTH_DB.withSession()), /withSession/);
 	} finally {
 		globalThis.__sveltekit_cloudflare_platform = previous;
 	}

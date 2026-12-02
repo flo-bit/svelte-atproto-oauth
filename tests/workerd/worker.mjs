@@ -86,7 +86,7 @@ export default {
 				}
 				case '/replica':
 					// A read-replication session instead of the binding: must be refused.
-					await cloudflareD1Sessions(env.OAUTH_DB.withSession('first-unconstrained')).get(DID);
+					cloudflareD1Sessions(env.OAUTH_DB.withSession('first-unconstrained'));
 					return Response.json({ ok: true });
 				case '/row': {
 					const row = await env.OAUTH_DB.prepare(

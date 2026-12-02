@@ -1,6 +1,8 @@
 import type { Store } from '@atcute/oauth-node-client';
 import type { CoordinatedSessionStore } from '../session-lock.js';
 import {
+	assertPrimary,
+	DEFAULT_D1_SESSION_TABLE,
 	d1Sessions,
 	d1SessionSchema,
 	isD1DatabaseLike,
@@ -293,13 +295,17 @@ export class CloudflareD1BindingError extends Error {
 
 // Local databases only (`vite dev`, `vite preview`): create the table on first use, so the app
 // runs before `wrangler d1 migrations apply --local` did. A deployed database is never altered.
-const devSchemaReady = new WeakMap<object, Promise<void>>();
+// One database can hold several tables (one per OAuth client or network).
+const devSchemaReady = new WeakMap<object, Map<string, Promise<void>>>();
 function withDevSchema(db: D1DatabaseLike, table: string | undefined): Promise<D1DatabaseLike> {
-	let ready = devSchemaReady.get(db);
+	const name = table ?? DEFAULT_D1_SESSION_TABLE;
+	let tables = devSchemaReady.get(db);
+	if (!tables) devSchemaReady.set(db, (tables = new Map()));
+	let ready = tables.get(name);
 	if (!ready) {
-		ready = (async () => void (await db.prepare(d1SessionSchema(table)).all()))();
-		devSchemaReady.set(db, ready);
-		ready.catch(() => devSchemaReady.delete(db));
+		const created = (async () => void (await db.prepare(d1SessionSchema(table)).all()))();
+		tables.set(name, (ready = created));
+		created.catch(() => tables.delete(name));
 	}
 	return ready.then(() => db);
 }
@@ -318,7 +324,7 @@ const warnedMemorySessions = new Set<string>();
  *   in-memory default with a warning; outside dev every use rejects with
  *   `CloudflareD1BindingError`, never with a fallback.
  * - `cloudflareD1Sessions(database)` takes the `D1Database` binding itself. A `withSession()`
- *   object is refused: it may read from a replica.
+ *   object is refused with a `TypeError` right here: it may read from a replica.
  */
 export function cloudflareD1Sessions(
 	bindingName: string,
@@ -338,6 +344,8 @@ export function cloudflareD1Sessions(
 				'atproto-oauth: cloudflareD1Sessions() expected a D1Database binding or binding name'
 			);
 		}
+		// A withSession() object is a mistake in the app's setup: say so at startup.
+		assertPrimary(arg);
 		return d1Sessions(() => arg, opts);
 	}
 	return () => {

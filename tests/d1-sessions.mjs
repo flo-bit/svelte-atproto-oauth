@@ -166,7 +166,7 @@ test('store: every query runs on the binding itself; a withSession() object is r
 	const db = fakeD1();
 	db.sqlite.exec(d1SessionSchema());
 	const replica = d1Sessions(() => fakeD1Session(db));
-	for (const attempt of [replica.get(DID), replica.set(DID, SESSION(1)), replica.delete(DID), replica[SESSION_COORDINATOR].begin(DID)])
+	for (const attempt of [replica.get(DID), replica.set(DID, SESSION(1)), replica.delete(DID), replica.clear(), replica[SESSION_COORDINATOR].begin(DID)])
 		await assert.rejects(attempt, (e) => e instanceof TypeError && /withSession/.test(e.message));
 	assert.equal(db.queries.length, 0);
 	await assert.rejects(pruneD1Sessions(fakeD1Session(db)), TypeError);
@@ -184,6 +184,69 @@ test('store: errors never carry the session or the statement; a missing table is
 	assert.doesNotMatch(`${failed.error.message}${failed.error.cause ?? ''}${failed.error.stack}`, /secret|INSERT/);
 	const unmigrated = d1Sessions(() => fakeD1());
 	await assert.rejects(unmigrated.get(DID), (e) => e instanceof D1SessionSchemaError && e.table === 'oauth_sessions');
+	await assert.rejects(pruneD1Sessions(fakeD1()), D1SessionSchemaError);
+});
+
+test('store: a table with other columns fails at once with the schema error, without retries', async () => {
+	const db = fakeD1();
+	db.sqlite.exec('CREATE TABLE oauth_sessions (did TEXT PRIMARY KEY, session_json TEXT, lease_id TEXT, lease_expires_at INTEGER, written_at INTEGER) WITHOUT ROWID');
+	const store = d1Sessions(() => db);
+	const schema = (e) => e instanceof D1SessionSchemaError && /columns/.test(e.message);
+	await assert.rejects(store.get(DID), schema);
+	db.queries.length = 0;
+	await assert.rejects(store[SESSION_COORDINATOR].begin(DID), schema);
+	assert.equal(db.queries.length, 1, 'not retried: a migration is missing, not a connection');
+	await assert.rejects(store.set(DID, SESSION(1)), schema);
+	db.sqlite.exec('DROP TABLE oauth_sessions; CREATE TABLE oauth_sessions (did TEXT PRIMARY KEY, session_json TEXT) WITHOUT ROWID');
+	await assert.rejects(pruneD1Sessions(db), schema);
+});
+
+// Second review, finding 2. A write that keeps the tokens (the request history migration) finds
+// "its" tokens stored whether it went in or not, so they prove nothing.
+test('store: a write that keeps the tokens is not taken for stored because the tokens match', async () => {
+	const store = await d1Store();
+	const locks = store[SESSION_COORDINATOR];
+	await store.set(DID, SESSION(1));
+	const withHistory = { ...SESSION(1), svelteAtproto: { version: 1, requestedScope: ['atproto'] } };
+	// The database is unreachable for every write; reads work.
+	let writes = 0;
+	store.db.intercept = async (statements, run) => {
+		if (!isWrite(statements)) return run();
+		writes++;
+		throw new Error('TEST database unreachable');
+	};
+	const failing = await locks.begin(DID);
+	await assert.rejects(failing.set(withHistory), lockError('unavailable'));
+	await failing.release();
+	assert.equal(writes, 4);
+	assert.equal((await store.get(DID)).svelteAtproto, undefined, 'nothing was stored, and nothing claims otherwise');
+	// The holder's lease was taken over by someone who released without writing.
+	store.db.intercept = null;
+	const slow = await locks.begin(DID);
+	store.expireLease(DID);
+	await (await locks.begin(DID)).release();
+	await assert.rejects(slow.set(withHistory), lockError('lease_lost'));
+	// A write that did go in is still recognized when repeated, by its lease id.
+	let lost = false;
+	store.db.intercept = async (statements, run) => {
+		if (!isWrite(statements) || lost) return run();
+		lost = true;
+		run();
+		throw new Error('TEST reply lost');
+	};
+	await (await locks.begin(DID)).set(withHistory);
+	assert.deepEqual((await store.get(DID)).svelteAtproto.requestedScope, ['atproto']);
+	// And new tokens still count as evidence once the lease id has left the bounded history.
+	store.db.intercept = null;
+	const rotating = await locks.begin(DID);
+	store.db.intercept = async (statements, run) => {
+		if (!isWrite(statements)) return run();
+		run();
+		store.db.sqlite.prepare("UPDATE oauth_sessions SET committed_leases = '[]'").run();
+		store.db.intercept = null;
+		throw new Error('TEST reply lost');
+	};
+	await rotating.set(SESSION(2));
 });
 
 test('store: the columns answer bulk questions without reading any session', async () => {
@@ -229,6 +292,20 @@ test('pruneD1Sessions removes sessions idle for 400 days and rows of abandoned l
 	assert.equal(await pruneD1Sessions(store.db), 2);
 	assert.deepEqual([...store.data.keys()].sort(), [dids[1], dids[4]].sort(), '399 days is kept');
 	assert.ok(store.row(dids[3]), 'a login in progress is left alone');
+	// Taking the lock does not renew `written_at`: an old session can be in the middle of a
+	// refresh or a login. Deleting its row would let a second holder in next to the first.
+	const busy = 'did:plc:busy';
+	await store.set(busy, SESSION(busy));
+	ago(busy, 401);
+	const held = await locks.begin(busy);
+	assert.equal(await pruneD1Sessions(store.db), 0, 'a row whose lock is held is left alone');
+	await held.set(SESSION('refreshed'));
+	assert.equal((await store.get(busy)).tokenSet.refresh_token, 'TEST-ONLY-rrefreshed');
+	assert.equal(await pruneD1Sessions(store.db), 0, 'and the write made it current');
+	ago(busy, 401);
+	await locks.begin(busy);
+	store.expireLease(busy);
+	assert.equal(await pruneD1Sessions(store.db), 1, 'a lease that ran out protects nothing');
 	assert.equal(await pruneD1Sessions(store.db, { idleDays: 400 }), 0);
 	assert.equal(await pruneD1Sessions(store.db, { idleDays: 30, limit: 1 }), 1, 'at most `limit` per call');
 	assert.equal(await pruneD1Sessions(store.db, { idleDays: 30 }), 1);
@@ -699,7 +776,8 @@ test('logout reports failure when the stored session could not be deleted', asyn
 	ctx.db.intercept = null;
 	assert.equal(browser.cookies.get('did'), cookie, 'still signed in, and told so');
 	assert.equal(ctx.sessions.data.has(DID), true);
-	assert.deepEqual(ctx.pds.stats.revokeRequests, [], 'nothing half done');
+	// The lock could not even be taken, so the session was never read: nothing was revoked.
+	assert.deepEqual(ctx.pds.stats.revokeRequests, []);
 	assert.equal((await ctx.a.handlers.logout(browser).catch((e) => e)).status, 200);
 	assert.equal(browser.cookies.get('did'), undefined);
 	assert.equal(await ctx.b.api.restoreSession(DID), null);

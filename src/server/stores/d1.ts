@@ -29,11 +29,11 @@ export interface D1SessionOptions {
 	waitMs?: number;
 }
 
-/** The session table is missing. Apply the migration (`d1SessionSchema()`). */
+/** The session table is missing or lacks a column. Apply the migration (`d1SessionSchema()`). */
 export class D1SessionSchemaError extends Error {
 	constructor(public readonly table: string) {
 		super(
-			`atproto-oauth: D1 table "${table}" does not exist. ` +
+			`atproto-oauth: D1 table "${table}" does not exist or does not have the expected columns. ` +
 				'Add d1SessionSchema() to a migration of the OAuth database and apply it.'
 		);
 		this.name = 'D1SessionSchemaError';
@@ -43,6 +43,8 @@ export class D1SessionSchemaError extends Error {
 export const DEFAULT_D1_SESSION_TABLE = 'oauth_sessions';
 const DEFAULT_LEASE_MS = 30_000;
 const DEFAULT_WAIT_MS = 10_000;
+/** A table from another schema is a setup mistake, not an outage: never retried. */
+const SCHEMA_ERROR = /no such (table|column)|has no column/i;
 /** A session that was not issued or refreshed for this long can be pruned. */
 export const D1_SESSION_RETENTION_DAYS = 400;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -106,7 +108,7 @@ export function isD1DatabaseLike(value: unknown): value is D1DatabaseLike {
  * `db.withSession()` may read from a replica that lags behind, which is the very problem this
  * store exists to avoid. Such an object is recognizable by its `getBookmark` method.
  */
-function assertPrimary(db: unknown): asserts db is D1DatabaseLike {
+export function assertPrimary(db: unknown): asserts db is D1DatabaseLike {
 	if (!isD1DatabaseLike(db))
 		throw new TypeError('atproto-oauth: expected a D1Database binding');
 	if (typeof (db as { getBookmark?: unknown }).getBookmark === 'function')
@@ -204,7 +206,7 @@ export function d1Sessions(
 		try {
 			return await operation();
 		} catch (error) {
-			if (error instanceof Error && /no such table/i.test(error.message))
+			if (error instanceof Error && SCHEMA_ERROR.test(error.message))
 				throw new D1SessionSchemaError(table);
 			throw new SessionLockError('unavailable');
 		}
@@ -270,15 +272,15 @@ export function d1Sessions(
 				heldFor = state.held_ms;
 			}
 			if (heldFor <= 0) {
-				// Counted from before this attempt was sent: the time spent waiting for the lock
-				// does not shorten the lease, while network delay only ever does.
-				const sent = Date.now();
+				// Counted from right before the attempt that was answered: time spent waiting for
+				// the lock or on a failed attempt does not shorten the lease, while network delay
+				// only ever does.
+				let sent = 0;
 				const granted = (
-					await retried(
-						() =>
-							rows<Row & { ttl_ms: number }>(db, SQL.acquire, did, id, leaseMs),
-						2
-					)
+					await retried(() => {
+						sent = Date.now();
+						return rows<Row & { ttl_ms: number }>(db, SQL.acquire, did, id, leaseMs);
+					}, 2)
 				)[0];
 				if (granted) {
 					const ttl = number(granted.ttl_ms);
@@ -312,9 +314,17 @@ export function d1Sessions(
 		/** True when the stored row shows that this lease's write is in. */
 		const stored = (row: Row | undefined, next: SessionWithHistory) => {
 			if (committed(row).includes(id)) return true;
-			// The history is bounded; the tokens themselves are the last evidence.
+			// The history is bounded; new tokens are the last evidence. Only new ones: a write
+			// that keeps the tokens (request history, nothing else) finds them stored whether it
+			// went in or not.
+			const before = session?.tokenSet;
+			const rotated =
+				!before ||
+				before.refresh_token !== next.tokenSet.refresh_token ||
+				before.access_token !== next.tokenSet.access_token;
 			const current = parse(row?.session_json)?.tokenSet;
 			return (
+				rotated &&
 				!!current &&
 				!!next.tokenSet.refresh_token &&
 				current.refresh_token === next.tokenSet.refresh_token &&
@@ -427,7 +437,8 @@ export function d1Sessions(
  * PDS stops accepting a refresh token after 3 months without use), and rows left by logins that
  * never completed. Call it from a scheduled handler, for example once a day. Returns the number
  * of rows deleted, at most `limit` (default 1000) per call; call again when it returns `limit`.
- * It scans the table: one row read per stored account.
+ * It scans the table: one row read per stored account. A row whose lock is held is left for
+ * the next run.
  */
 export async function pruneD1Sessions(
 	db: D1DatabaseLike,
@@ -436,16 +447,23 @@ export async function pruneD1Sessions(
 	assertPrimary(db);
 	const table = tableName(options.table);
 	const idleMs = clamp(options.idleDays, D1_SESSION_RETENTION_DAYS, 1, 36_500) * DAY_MS;
-	const deleted = await db
-		.prepare(
-			`DELETE FROM ${table} WHERE did IN (SELECT did FROM ${table} WHERE
-				(session_json IS NOT NULL AND written_at < ${NOW} - ?1)
-				OR (session_json IS NULL AND written_at < ${NOW} - ?2
-					AND (lease_expires_at IS NULL OR lease_expires_at < ${NOW}))
-				LIMIT ?3)
-			RETURNING did`
-		)
-		.bind(idleMs, DAY_MS, Math.trunc(clamp(options.limit, 1000, 1, 10_000)))
-		.all();
-	return deleted.results?.length ?? 0;
+	try {
+		// Taking the lock does not touch `written_at`, so an old row can be in use right now.
+		const deleted = await db
+			.prepare(
+				`DELETE FROM ${table} WHERE did IN (SELECT did FROM ${table} WHERE
+					(lease_id IS NULL OR lease_expires_at IS NULL OR lease_expires_at < ${NOW})
+					AND ((session_json IS NOT NULL AND written_at < ${NOW} - ?1)
+						OR (session_json IS NULL AND written_at < ${NOW} - ?2))
+					LIMIT ?3)
+				RETURNING did`
+			)
+			.bind(idleMs, DAY_MS, Math.trunc(clamp(options.limit, 1000, 1, 10_000)))
+			.all();
+		return deleted.results?.length ?? 0;
+	} catch (error) {
+		if (error instanceof Error && SCHEMA_ERROR.test(error.message))
+			throw new D1SessionSchemaError(table);
+		throw error;
+	}
 }

@@ -521,6 +521,10 @@ test('cloudflareD1Sessions(name) uses the local D1 of the platform proxy in vite
 		await store.set(DID, D1_SESSION);
 		assert.deepEqual(await cloudflareD1Sessions('OAUTH_DB')().get(DID), D1_SESSION);
 		assert.equal(local.sqlite.prepare('SELECT count(*) AS n FROM oauth_sessions').get().n, 1, 'stored in the database, not in memory');
+		// A second OAuth client with its own table in the same local database gets its table too.
+		const other = cloudflareD1Sessions('OAUTH_DB', { table: 'oauth_sessions_other' })();
+		await other.set(DID, D1_SESSION);
+		assert.equal(local.sqlite.prepare('SELECT count(*) AS n FROM oauth_sessions_other').get().n, 1);
 	}
 }));
 
@@ -574,7 +578,7 @@ test('cloudflareD1Sessions: dev without a binding warns and uses memory; a KV na
 		assert.throws(() => cloudflareD1Sessions(mockKV()), TypeError);
 		const db = migrated();
 		await cloudflareD1Sessions(db).set(DID, D1_SESSION);
-		await assert.rejects(cloudflareD1Sessions(fakeD1Session(db)).get(DID), /withSession/);
+		assert.throws(() => cloudflareD1Sessions(fakeD1Session(db)), /withSession/, 'refused when created, not at the first query');
 	} finally {
 		console.warn = origWarn;
 	}
