@@ -1,5 +1,34 @@
 # @svelte-atproto/oauth
 
+## 0.6.0
+
+### Minor Changes
+
+- b71e7fc: Harden server OAuth against login CSRF and replay of old identity cookies.
+
+  Bind login, signup, and permission callbacks to a per-flow HttpOnly browser cookie, verified before code exchange. Keep parallel tabs independent. Sign the login generation and an enforced expiration into session cookies; bind restoration, subsequent SDK reads, and logout to that generation. Preserve generation metadata across refreshes, including recoverable history-read failures.
+
+  Existing DID-only cookies and unbound in-flight callbacks intentionally fail closed: users must sign in again and restart pending authorization flows. No storage migration or new binding is needed. Upgrade every instance; distributed deployments still require a distributed request lock and strongly consistent session/state storage. Browser-only authentication is unchanged.
+
+- 46cf842: Fix name-based `cloudflareKV('BINDING_NAME')` lookup on SvelteKit 3 / `@sveltejs/adapter-cloudflare` 8 and stop using deprecated `$app/environment`.
+
+  - Resolve named KV bindings from `event.platform.env` (SvelteKit 2), `cloudflare:workers` `env` (SvelteKit 3 / `workerd`), and `@sveltejs/adapter-cloudflare` 8's local platform proxy in `vite dev`/`vite preview`, without adding a static `cloudflare:workers` import that would break non-Cloudflare or SvelteKit 2 builds.
+  - Stop silently falling back to in-memory storage outside dev: missing named KV bindings log an error once and reject store operations with `CloudflareKVBindingError`, and custom store factories returning `undefined`/`null` outside dev throw instead of falling back to memory.
+  - Allow `readThroughCache`, `loadMiniDoc`, `loadHandle`, `loadBskyProfile`, and `loadBskyProfiles` to accept store factories like `cloudflareKV('PROFILE_CACHE')` directly.
+  - Switch internal `$app/environment` imports to `$app/env` (eliminating SvelteKit 3's `app_environment_deprecated` warning) and update the `@sveltejs/kit` peer dependency range to `^2.63.0 || ^3.0.0`.
+
+- 7b13987: Add a strongly consistent session store for Cloudflare on D1, with a distributed, fenced refresh lock, and APIs to act for a stored account.
+
+  - `cloudflareD1Sessions(binding)` (`/server/stores/cloudflare`) keeps each account's session and its refresh lock in one row of a D1 table, always read from the primary. Opt-in; `cloudflareKV` and custom stores keep working. It needs a D1 database used for nothing else and the table from `d1SessionSchema()`; `pruneD1Sessions(db)` deletes sessions idle for 400 days. Switching an app signs everyone out once; tokens are not migrated. A missing binding rejects with `CloudflareD1BindingError`, a missing table or column with `D1SessionSchemaError`.
+  - `atproto.api.restoreSession(did)` restores any stored account's session, for bots and invite links.
+  - `atproto.api.getGrantInfo(did)` reports when a grant was issued and last refreshed, and estimates how long it stays usable from assumed server limits (`grantLifetimes` to override).
+  - A restored session object now stays tied to the grant it was restored from. After a new login or a permission upgrade for that account, the old object's requests fail and it no longer reads, refreshes, overwrites or deletes the new grant. Restore per request.
+  - Logout now deletes the stored session under the session lock and revokes the token afterwards, instead of holding the lock during the revocation request. If the stored session cannot be deleted, `logout()` throws a 503 and keeps the cookies instead of reporting success; the `/client` `logout()` helper rejects instead of redirecting whenever the request failed or the response was not a success. Handle the rejection.
+
+- 9338e8a: Pass the authorization server's OAuth error code through to the app.
+
+  Failed callbacks keep `?error=auth_denied|auth_failed` and add `&error_code=<code>` when the authorization server reported one (for example `invalid_scope`). A rejected authorization request makes `startLogin`/`requestPermissions` throw a 400 with `{ message, code? }`, and the `/client` helpers reject with an `Error` that has `code`. Descriptions are never passed on. Only codes defined by the OAuth specifications are passed on, and a code left in the return URL by an earlier attempt is removed.
+
 ## 0.5.0
 
 ### Minor Changes
