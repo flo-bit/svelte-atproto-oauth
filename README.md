@@ -112,7 +112,7 @@ Per request, `event.locals.{ did, session, client }` is populated for any signed
 |---|---|
 | `/server` | `createAtprotoAuth`, types — server (confidential / loopback) flow |
 | `/server/stores/memory` | `memory()` |
-| `/server/stores/cloudflare` | `cloudflareKV(bindingName \| namespace, opts?)` |
+| `/server/stores/cloudflare` | `cloudflareKV(bindingName \| namespace, opts?)`, `cloudflareD1Sessions(bindingName \| database, opts?)`, `d1SessionSchema()`, `pruneD1Sessions(database)` |
 | `/server/stores/upstash` | `upstashRedis({ url, token })` |
 | `/client` | `login(handle, options?)`, `signup(options?)`, `requestPermissions(scope, options?)`, `logout()` — helpers for the **server** flow |
 | `/browser` | `createAtprotoBrowserAuth` — full **browser-only** flow for static-site deploys (GH Pages, etc.) |
@@ -132,9 +132,13 @@ atproto.api.startLogin({ handle?, signup?, scope?, returnTo? })  // → { url }
 atproto.api.requestPermissions({ scope, requirements?, previousScope?, returnTo? }) // → { url: string | null }
 atproto.api.getPermissions({ refresh? }) // → { did, requestedScope, grantedScope }
 atproto.api.can({ type: 'repo', collection, action: 'create' }) // → boolean
-atproto.api.logout()              // revokes session + clears cookies
+atproto.api.logout()              // deletes the stored session, revokes it, clears cookies
 atproto.api.getSession()          // → { did, session, client } from event.locals
+atproto.api.restoreSession(did)   // → { did, session, client } | null, for any stored account
+atproto.api.getGrantInfo(did)     // → issue/refresh times and lifetime estimates, or null
 ```
+
+`logout()` deletes the stored session first and revokes the grant at the authorization server afterwards. If the stored session could not be deleted (session store unreachable, lock busy) it throws a 503 and leaves the cookies in place, so the person is not told they signed out while `restoreSession(did)` would still work; A failed revocation is logged and does not fail the logout. If the session was read but deleting it then failed, the grant is still revoked at the authorization server and the call still fails. The `/client` `logout()` helper rejects instead of redirecting whenever the request failed or the response was not a success, including a network error; catch it and tell the person they may still be signed in.
 
 `returnTo` must be a local absolute path (for example `/compose?draft=1`); unsafe paths are rejected. It is stored per authorization flow, so tabs cannot overwrite each other's destinations. The hook delivers cookie changes on intercepted responses, including logout deletions.
 
@@ -156,7 +160,8 @@ Signed session cookies include a login-generation identifier and a server-checke
 | `sessions` | in-memory | Any `Store<Did, StoredSession>` |
 | `states` | in-memory (10m TTL) | Any `Store<string, StoredState>` |
 | `redirectPath` / `metadataPath` / `jwksPath` / `loginPath` / `logoutPath` / `permissionsPath` | `/oauth/...` | Override path defaults |
-| `requestLock` | Process-local lock | Multi-worker deployments need a distributed lock **and strongly consistent session storage** |
+| `requestLock` | Process-local lock | Multi-worker deployments need a distributed lock **and strongly consistent session storage**; on Cloudflare use `cloudflareD1Sessions` instead |
+| `grantLifetimes` | Reference PDS limits | Limits assumed by `getGrantInfo` for an authorization server |
 | `plc` / `doh` | Public PLC / Cloudflare DoH | Override identity endpoints |
 | `actorResolver` / `handleResolver` / `didDocumentResolver` | Local resolution | Inject atcute-compatible resolvers; actor override failures do not retry the defaults |
 | `fetch` / `network` | Global fetch / public endpoints | Custom server transport or shared network profile (configure transport on the profile when using both) |
@@ -265,7 +270,7 @@ Browser-only auth uses `login(handle, options)`, `signup(options)`, `requestPerm
 
 Denial preserves the previous session. Server and browser permission upgrades are bound to the login that initiated them: logout invalidates pending upgrades, including when the same account subsequently logs in again. Browser lifecycle APIs use a shared Web Lock across tabs and require a secure context (as does the browser SDK). If a browser token exchange is already in flight, logout waits for its commit and then revokes/deletes the replacement before resolving. These guards coordinate this package's APIs, not arbitrary writes or direct operations on the underlying SDK. Server multi-worker deployments require the distributed lock and strongly consistent storage described above.
 
-Server callbacks report `auth_denied`, `auth_failed`, or `permissions_missing`. Preserve drafts and re-check capabilities after returning. Missing-permission failures do not trigger automatic redirects or write retries; the app decides whether to show a dialog or offer an upgrade. A 403 alone does not prove a missing scope. The browser SDK commits replacement grants before returning, so a reduced grant remains the **actual new session** with `reduced_grant`, not a rolled-back grant. Offer a recovery option. Neither mode can prevent the AS from invalidating older tokens.
+Server callbacks report `auth_denied`, `auth_failed`, or `permissions_missing` in `?error=`. When the authorization server itself reported an OAuth error, its code is added as `&error_code=` (for example `error=auth_failed&error_code=invalid_scope`), so an app can retry a login with fewer scopes. The same code is available when the authorization request is rejected before the redirect: `startLogin`/`requestPermissions` throw a 400 whose body is `{ message, code? }`, and the `/client` helpers reject with an `Error` carrying `code`. Only the code is passed on, never the description, and only if it is one of the codes defined by the OAuth specifications (RFC 6749, PAR, DPoP, OpenID Connect); anything else a server sends is dropped. It is absent when the failure was local (network, state, storage), and a code left in the return URL by an earlier attempt is removed. Treat it as a hint from a remote server, not as proof. Preserve drafts and re-check capabilities after returning. Missing-permission failures do not trigger automatic redirects or write retries; the app decides whether to show a dialog or offer an upgrade. A 403 alone does not prove a missing scope. The browser SDK commits replacement grants before returning, so a reduced grant remains the **actual new session** with `reduced_grant`, not a rolled-back grant. Offer a recovery option. Neither mode can prevent the AS from invalidating older tokens.
 
 ### Handling a failed write
 
@@ -294,6 +299,8 @@ Only explicit `insufficient_scope`/`InsufficientScope` errors on 401/403 respons
 Generation-bound sessions do not sign out just because configured scopes change. Legacy server scope-history cookies can still migrate for an otherwise valid generation-bound session. Existing browser sessions acquire a login generation when starting their first upgrade, without inventing requested-scope history. Browser callbacks must return to the initiating tab with its pending authorization intact; callbacks without that state and old unbound upgrade flows fail closed and must be restarted. If an incremental request raises `PermissionHistoryUnavailableError`, provide `previousScope` with the known original request, or explicitly log in with the full desired scope; expanded sets cannot safely reconstruct legacy history.
 
 Removing a declaration does not revoke existing access. An upgrade retaining a no-longer-declared token fails validation rather than silently dropping it. Loopback client IDs embed scopes, so changing declarations during development can still invalidate old refresh tokens.
+
+**Logout can fail, with every store:** `atproto.api.logout()` throws a 503 when the stored session could not be deleted, and the `/client` `logout()` helper rejects (and does not redirect) when the request failed or the response was not a success. Earlier versions cleared the cookies and redirected regardless. Handle the rejection, for example `logout().catch(() => (message = 'Could not sign out. Try again.'))`; a bare `onclick={logout}` leaves an unhandled rejection.
 
 After upgrading from 0.3.x, remove hooks that manually append `oauth_return_to` and keep passing `returnTo`. Existing scaffolded apps also need the hardened login-page return-path validator; updating the addon does not rewrite generated files.
 
@@ -479,9 +486,129 @@ import { cloudflareKV } from '@svelte-atproto/oauth/server/stores/cloudflare';
 import { upstashRedis } from '@svelte-atproto/oauth/server/stores/upstash';
 ```
 
-Or implement your own — anything matching atcute's `Store<K, V>` interface works. Session adapters must preserve the extra `svelteAtproto` request-history and `svelteAtprotoSessionId` login-generation fields; `/server` exports `SessionWithHistory` and `AuthorizationHistory` types.
+Or implement your own — anything matching atcute's `Store<K, V>` interface works. Session adapters must preserve the extra `svelteAtproto` request-history, `svelteAtprotoGrant` times and `svelteAtprotoSessionId` login-generation fields; `/server` exports `SessionWithHistory` and `AuthorizationHistory` types.
 
-For multiple workers, configure `requestLock(name, operation)` with a distributed lock and use strongly consistent session storage. Cloudflare KV is eventually consistent: a lock alone does not make its read-modify-write operations atomic. State storage must also support timely, single-use callback consumption.
+For multiple workers, sessions need strongly consistent storage and a lock that all workers share. On Cloudflare use `cloudflareD1Sessions` (next section). Elsewhere, configure `requestLock(name, operation)` with a distributed lock and use a strongly consistent store. Cloudflare KV is eventually consistent: a lock around it does not help, because the next worker can still read the old tokens. State storage must support timely, single-use callback consumption; KV is fine for that.
+
+### Cloudflare: sessions in D1
+
+`cloudflareD1Sessions` keeps sessions in a D1 table, one row per account, together with the lock that guards token refresh. Every query runs on the database's primary, so reads are strongly consistent; only one worker refreshes at a time, and a worker that lost the lock cannot write. Use it when more than one isolate can touch the same account's session, in particular when your server acts for an account from someone else's request (`restoreSession` below).
+
+Why KV is not enough: refresh tokens are single-use, and the reference PDS deletes the whole grant when a used one is presented again. With KV, a worker in another location can read the previous tokens for a minute or more after a refresh, and the per-process lock does not see other isolates. Either way the old refresh token gets sent twice and the person is signed out.
+
+**Use a D1 database that holds nothing else.** The rows contain refresh tokens and DPoP private keys. In a database shared with app data, restoring that database with Time Travel to undo an app mistake would also put back refresh tokens that have been used since, and every affected person would lose their grant at the next refresh; and every export or dump of the database would contain everyone's tokens. A database of its own is restored and exported only on purpose.
+
+```sh
+wrangler d1 create my-app-oauth
+```
+
+```jsonc
+// wrangler.jsonc
+{
+  "d1_databases": [
+    { "binding": "OAUTH_DB", "database_name": "my-app-oauth", "database_id": "<id>", "migrations_dir": "migrations/oauth" }
+  ]
+}
+```
+
+```sql
+-- migrations/oauth/0001_oauth_sessions.sql: the output of d1SessionSchema()
+CREATE TABLE IF NOT EXISTS oauth_sessions (
+	did TEXT PRIMARY KEY,
+	session_json TEXT,
+	lease_id TEXT,
+	lease_expires_at INTEGER,
+	committed_leases TEXT NOT NULL DEFAULT '[]',
+	issued_at INTEGER,
+	refreshed_at INTEGER,
+	access_token_expires_at INTEGER,
+	confidential INTEGER,
+	issuer TEXT,
+	written_at INTEGER
+) WITHOUT ROWID;
+```
+
+```sh
+wrangler d1 migrations apply my-app-oauth --remote
+```
+
+```ts
+// src/lib/atproto/index.ts
+import { cloudflareKV, cloudflareD1Sessions } from '@svelte-atproto/oauth/server/stores/cloudflare';
+
+export const atproto = createAtprotoAuth({
+  // ...
+  sessions: cloudflareD1Sessions('OAUTH_DB'),
+  states: cloudflareKV('OAUTH_STATES', { ttl: 600 }) // callback state stays in KV
+});
+```
+
+Nothing else is needed: no extra build step and no change to the Worker entry. Delete sessions nobody used for 400 days from a scheduled handler, for example once a day:
+
+```ts
+import { pruneD1Sessions } from '@svelte-atproto/oauth/server/stores/cloudflare';
+
+export default {
+  async scheduled(_controller, env) {
+    await pruneD1Sessions(env.OAUTH_DB); // resolves to the number of rows deleted
+  }
+};
+```
+
+Options: `table` (default `oauth_sessions`; pass the same name to `d1SessionSchema(table)` and `pruneD1Sessions(db, { table })` when one database serves several OAuth clients or networks), `leaseMs` (how long a refresh may hold the lock, default 30 s), `waitMs` (how long a request waits for the lock, default 10 s, at most 20 s: the OAuth SDK allows a session lookup 30 s in all, counted from before the wait). Pass the `D1Database` binding instead of a name if you prefer; outside a SvelteKit request (a `scheduled` handler) a name is resolved from `cloudflare:workers`, which exists on SvelteKit 3 / adapter-cloudflare 8, so pass the binding there on SvelteKit 2. Do not set `requestLock`; it is not used for sessions with this store.
+
+**Behaviour to know about**
+
+- Pass the binding itself, never `env.OAUTH_DB.withSession()`. A session object may read from a replica that is behind; `cloudflareD1Sessions` refuses one with a `TypeError`. Enabling read replication on the database is harmless but brings nothing: this store always asks the primary.
+- A D1 database has one primary, in one region. Every signed-in request makes one query to it (three when it also calls `getPermissions`/`can`), so a person far from that region pays a round trip across the world on each request, on the order of 100 to 200 ms; nobody has measured this for this library yet. Create the database with a location hint near most of your users.
+- A request that cannot get the lock within `waitMs` is treated like any temporary failure: the cookie is kept and that one request is served signed out. `restoreSession` throws `SessionLockError` in that case. Waiting means asking the database again after a growing pause; a refresh normally takes well under a second.
+- If a worker dies between receiving a refreshed token and storing it, that token is lost and the grant ends at the next refresh; the person signs in again. The same happens when the database stays unreachable through every attempt to store it and the write did not go in; if it did go in, the grant lives on. No lock can undo a refresh the authorization server has already performed. A stale token is never written.
+- A missing binding outside development rejects with `CloudflareD1BindingError`, and a missing table or column with `D1SessionSchemaError`; nothing falls back to memory. In `vite dev` and `vite preview` the binding is the real local D1 of Wrangler's platform proxy, sessions survive a restart, and the table is created on first use. Only when the binding is missing in dev are sessions kept in memory, with a warning.
+- The columns besides `session_json` are there for your own bulk questions, in milliseconds since the epoch: `issued_at`, `refreshed_at`, `access_token_expires_at`, `confidential` (1 or 0), `issuer`, `written_at`. For example, which accounts hold a grant that should outlast a date: `SELECT did FROM oauth_sessions WHERE session_json IS NOT NULL AND confidential = 1 AND issued_at + 63115200000 > ?` (see "How long will a grant last?" for what that number assumes). Add your own index if you query often; each index costs one more row written per refresh. Never select `session_json` in a shell or a log. Do not write to the table yourself.
+- `DELETE FROM oauth_sessions` signs everyone out here; it does not revoke the grants at the authorization servers.
+- Cost: one row read per signed-in request and two rows written per hourly refresh, with no per-request charge. On the free plan the first limit reached is 100,000 rows written per day, around 25,000 accounts that are each active two hours a day.
+
+**Switching an existing app from KV**
+
+1. Create the database, add the binding, apply the migration, and change `sessions` as above. Keep `states` on KV.
+2. Add `pruneD1Sessions` to a scheduled handler.
+3. Remove a custom `requestLock`, and replace any second OAuth client or direct KV read of sessions with `atproto.api.restoreSession(did)` / `getGrantInfo(did)`.
+4. Deploy. **Everyone is signed out once** and signs in again: the new table starts empty, and tokens are not copied over. The old grants stay in KV and at the authorization server until they expire; you can delete the old session keys once nothing else uses that namespace.
+
+The `@svelte-atproto/sv` add-on does not set this up yet; follow the steps above after scaffolding with `storage:cloudflare`.
+
+### Acting for an account from another request
+
+```ts
+const host = await atproto.api.restoreSession(hostDid); // { did, session, client } | null
+if (host) await host.client.post('com.atproto.repo.createRecord', { input });
+```
+
+`restoreSession(did, { refresh? })` restores the stored session of any account, whoever is making the request: a cron job, a bot, a guest redeeming an invite link. It is not tied to a cookie and performs **no authorization**: decide first whether this request may act as that account, keep the result on the server, and treat the DID as a secret-bearing capability in your own code. It resolves `null` when there is no usable grant (never signed in, signed out, revoked, expired) and throws when that could not be determined (network or storage failure, busy lock); retry those. It is safe next to that account's own requests to the extent the session store is; on Cloudflare that means `cloudflareD1Sessions`.
+
+Never call it with a DID taken from a guest's request without your own check (a valid invite, a job you scheduled), and never return the session, the client or tokens to a browser. Restore per request rather than keeping the result: a session object belongs to the grant it was restored from, and after that account signs in again or upgrades its permissions the old object's requests fail instead of touching the new grant.
+
+### How long will a grant last?
+
+```ts
+const grant = await atproto.api.getGrantInfo(hostDid);
+if (grant?.estimate.usableUntilIfRefreshed && grant.estimate.usableUntilIfRefreshed > event.endsAt) {
+  // probably still usable at the end of the event
+}
+```
+
+`getGrantInfo(did)` reads storage only (no refresh, no network) and returns `null` when nothing is stored. Like `restoreSession` it performs **no authorization** and works for any account: it tells whoever sees its result that the account signed in here, with which scopes and when, so do not expose it to guests either. The result is a plain object with `Date` values. What it reports falls in three groups:
+
+| | Fields | Source |
+|---|---|---|
+| Known | `issuedAt`, `refreshedAt` | Recorded by your server when it received and last refreshed the tokens. `null` for sessions stored before this version: a refresh then records `refreshedAt`, but `issuedAt` and the estimates built on it stay `null` until the next sign-in. |
+| Known | `accessTokenExpiresAt`, `scope`, `issuer`, `confidential`, `refreshable` | From the last token response and the stored session. The access token's expiry (about an hour) is not the grant's lifetime. |
+| Assumed | `assumed.session`, `assumed.refresh` | Authorization servers do not publish these. The defaults are the reference PDS's constants: a grant ends 2 years after it was issued and a refresh token expires after 3 months without use for confidential clients; 2 weeks for both for public clients, which includes the loopback client used in development. |
+| Estimated | `estimate.sessionEndsAt`, `refreshableUntil`, `usableUntil`, `usableUntilIfRefreshed` | Known times plus assumed limits. `usableUntil` assumes nothing refreshes the grant from now on; `usableUntilIfRefreshed` assumes it is used at least once per refresh limit. |
+
+Treat the estimates as "probably", never as a guarantee: the person can revoke access at any moment, a server may apply other limits or change them, and a refresh can fail. Handle `restoreSession` returning `null` wherever you rely on a grant. A permission upgrade is a new grant and restarts `issuedAt`. If you know the limits of a particular server, supply them: `grantLifetimes: ({ issuer, confidential }) => ({ session, refresh })` in milliseconds.
+
+### KV binding lookup
 
 `cloudflareKV` accepts either a binding name or a `KVNamespace` directly. Name-based lookups (`cloudflareKV('OAUTH_SESSIONS')`) resolve `event.platform.env` on SvelteKit 2 and `cloudflare:workers` `env` on SvelteKit 3 / `@sveltejs/adapter-cloudflare` 8 (including Vite's local platform proxy in dev/preview). In dev, a missing binding falls back to in-memory storage; outside dev, missing bindings log an error and reject with `CloudflareKVBindingError` instead of silently falling back to memory. When passing a binding directly from `cloudflare:workers`, wrap it in a function (`() => cloudflareKV(env.OAUTH_SESSIONS)`) because Worker bindings are unavailable during build/prerender.
 
@@ -507,7 +634,7 @@ Pass them the atcute `Client` from a server or browser session created here.
 
 ## Development
 
-Use Node 24 LTS and pnpm. `pnpm test` runs type checks, builds, and regression tests. CI runs the suite with both SvelteKit 2 and 3; the add-on's integration suite also checks, builds, and serves generated applications on both majors. For manual server/browser testing, see the [progressive-permissions example](examples/progressive-permissions/README.md).
+Use Node 24 LTS and pnpm. `pnpm test` runs type checks, builds, and regression tests, including one suite in real workerd (through Miniflare, two isolates on one local D1 database) and a second pass of the server suites against the D1 session store. CI runs the suite with both SvelteKit 2 and 3; the add-on's integration suite also checks, builds, and serves generated applications on both majors. For manual server/browser testing, see the [progressive-permissions example](examples/progressive-permissions/README.md).
 
 ## Status
 

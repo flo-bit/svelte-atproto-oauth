@@ -2,7 +2,7 @@ import './support/register.mjs';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
-	nodeRuntime,
+	nodeRuntime, sessionStore, d1Mode,
 	memoryStore,
 	DID,
 	OTHER_DID,
@@ -19,9 +19,13 @@ const { setSignedCookie } = await import('../src/server/cookie.ts');
 const { authorizationSessions } = await import('../src/server/authorization.ts');
 const { readSessionCookie } = await import('../src/server/session-cookie.ts');
 const secret = 'TEST-ONLY-cookie-secret';
-function setup(scope = ['atproto', POST, INCLUDE, BLOB]) {
+// These steer the run by replacing store.get/set, which a store with its own lock never calls
+// (the test would wait forever, or pass without testing anything). tests/d1-sessions.mjs has
+// the same cases for that store, driven by failing or delaying its queries instead.
+const storeHooksSkipped = d1Mode && 'replaces store methods; see tests/d1-sessions.mjs';
+async function setup(scope = ['atproto', POST, INCLUDE, BLOB]) {
 	const t = nodeRuntime();
-	const sessions = memoryStore(),
+	const sessions = await sessionStore(),
 		states = memoryStore();
 	const config = { scope, cookieSecret: secret, sessions, states };
 	const auth = createAtprotoAuth(config);
@@ -57,7 +61,7 @@ async function login(ctx, scope = 'atproto', grant = scope) {
 }
 
 test('existing login requests configured scope; override requests exactly identity', async () => {
-	const ctx = setup();
+	const ctx = await setup();
 	await ctx.auth.api.startLogin({ handle: 'test.example.com' });
 	assert.equal(
 		ctx.t.requests.findLast((r) => r.path === '/par').body.get('scope'),
@@ -73,7 +77,7 @@ test('existing login requests configured scope; override requests exactly identi
 	assert.deepEqual(ctx.sessions.data.get(DID).svelteAtproto.requestedScope, ['atproto']);
 });
 test('undeclared scope and missing identity fail before network calls', async () => {
-	const ctx = setup();
+	const ctx = await setup();
 	await assert.rejects(
 		ctx.auth.api.startLogin({ handle: 'test.example.com', scope: 'atproto repo:*' }),
 		(e) => e.status === 400
@@ -82,7 +86,7 @@ test('undeclared scope and missing identity fail before network calls', async ()
 	assert.equal(ctx.t.requests.length, 0);
 });
 test('include request and expanded grant remain distinct across restore and refresh', async () => {
-	const ctx = setup();
+	const ctx = await setup();
 	await login(ctx, `atproto ${INCLUDE}`, `atproto ${POST}`);
 	assert.deepEqual(await ctx.auth.api.getPermissions(), {
 		did: DID,
@@ -107,7 +111,7 @@ test('include request and expanded grant remain distinct across restore and refr
 	);
 });
 test('incremental request retains original include token and binds to the current DID', async () => {
-	const ctx = setup();
+	const ctx = await setup();
 	await login(ctx, `atproto ${INCLUDE}`, `atproto ${POST}`);
 	await ctx.auth.api.requestPermissions({ scope: BLOB, returnTo: '/attach?draft=1' });
 	const state = [...ctx.states.data.values()].at(-1).userState;
@@ -118,7 +122,7 @@ test('incremental request retains original include token and binds to the curren
 	assert.equal(await ctx.auth.api.can({ type: 'blob', mimeType: 'image/png' }), true);
 });
 test('already granted direct permissions and concrete include requirements skip redirects', async () => {
-	const ctx = setup();
+	const ctx = await setup();
 	await login(ctx, `atproto ${INCLUDE}`, `atproto ${POST}`);
 	const count = ctx.t.requests.length;
 	assert.deepEqual(await ctx.auth.api.requestPermissions({ scope: POST }), { url: null });
@@ -133,7 +137,7 @@ test('already granted direct permissions and concrete include requirements skip 
 	assert.ok((await ctx.auth.api.requestPermissions({ scope: INCLUDE })).url);
 });
 test('partial grant reports missing new permissions without claiming a successful upgrade', async () => {
-	const ctx = setup();
+	const ctx = await setup();
 	await login(ctx);
 	await ctx.auth.api.requestPermissions({ scope: POST, returnTo: '/compose' });
 	assert.equal(await callback(ctx, 'atproto'), '/compose?error=permissions_missing');
@@ -147,7 +151,7 @@ test('partial grant reports missing new permissions without claiming a successfu
 for (const returnTo of ['/a/..//evil.example', '/%2e%2e//evil.example', '/a/%2E%2e//evil.example']) {
 	for (const outcome of ['auth_denied', 'auth_failed', 'permissions_missing']) {
 		test(`callback ${outcome} cannot turn ${returnTo} into an external redirect`, async () => {
-			const ctx = setup();
+			const ctx = await setup();
 			if (outcome === 'permissions_missing') {
 				await login(ctx);
 				await ctx.auth.api.requestPermissions({ scope: POST, returnTo });
@@ -158,29 +162,101 @@ for (const returnTo of ['/a/..//evil.example', '/%2e%2e//evil.example', '/a/%2E%
 			const location = await callback(ctx, 'atproto', {
 				error: outcome === 'auth_denied' ? 'access_denied' : undefined
 			});
-			assert.equal(location, `/?error=${outcome}`);
+			assert.equal(location, `/?error=${outcome}${outcome === 'auth_denied' ? '&error_code=access_denied' : ''}`);
 			assert.equal(new URL(location, 'https://client.example.com').origin, 'https://client.example.com');
 		});
 	}
 }
 test('callback error redirects preserve local encoded paths, queries, and fragments', async () => {
-	const ctx = setup();
+	const ctx = await setup();
 	await ctx.auth.api.startLogin({
 		handle: 'test.example.com', scope: 'atproto',
 		returnTo: '/team/%F0%9F%8C%B1?draft=hello%20world#step%202'
 	});
 	assert.equal(
 		await callback(ctx, '', { error: 'access_denied' }),
-		'/team/%F0%9F%8C%B1?draft=hello+world&error=auth_denied#step%202'
+		'/team/%F0%9F%8C%B1?draft=hello+world&error=auth_denied&error_code=access_denied#step%202'
 	);
 });
 test('legacy callback error return cookies cannot normalize into external redirects', async () => {
-	const ctx = setup();
+	const ctx = await setup();
 	ctx.t.event.cookies.set('oauth_return_to', '/a/..//evil.example');
 	assert.equal(await callback(ctx, '', { stateId: 'unknown', error: 'access_denied' }), '/?error=auth_failed');
 });
+test('callback passes the authorization server error code through, never its description', async () => {
+	const ctx = await setup();
+	await ctx.auth.api.startLogin({ handle: 'test.example.com', scope: 'atproto', returnTo: '/login?x=1' });
+	const stateId = [...ctx.states.data.keys()].at(-1);
+	ctx.t.event.url = new URL(
+		`https://client.example.com/oauth/callback?state=${stateId}&iss=https://as.example.com&error=invalid_scope&error_description=TEST-ONLY%20detail`
+	);
+	const location = await ctx.auth.handlers.callback(ctx.t.event).catch((e) => e.location);
+	assert.equal(location, '/login?x=1&error=auth_failed&error_code=invalid_scope');
+	await ctx.auth.api.startLogin({ handle: 'test.example.com', scope: 'atproto' });
+	assert.equal(
+		await callback(ctx, '', { error: 'access_denied' }),
+		'/?error=auth_denied&error_code=access_denied'
+	);
+	// Only codes from the OAuth specifications pass: free text, markup, and well-formed text of
+	// the authorization server's own choosing are dropped.
+	for (const bad of ['Invalid Scope', '<script>', 'a'.repeat(65), 'account_locked_visit_evil_example', 'constructor']) {
+		await ctx.auth.api.startLogin({ handle: 'test.example.com', scope: 'atproto' });
+		assert.equal(await callback(ctx, '', { error: bad }), '/?error=auth_failed');
+	}
+	// A failure on our side (no error from the authorization server) has no code.
+	await ctx.auth.api.startLogin({ handle: 'test.example.com', scope: 'atproto' });
+	ctx.t.tokenError = true;
+	assert.equal(await callback(ctx, 'atproto'), '/?error=auth_failed');
+});
+test('a retry from an error page does not carry the earlier attempt’s error code along', async () => {
+	const ctx = await setup();
+	// The login helper returns to the current URL, which still shows the first failure.
+	const returnTo = '/login?x=1&error=auth_failed&error_code=invalid_scope';
+	await ctx.auth.api.startLogin({ handle: 'test.example.com', scope: 'atproto', returnTo });
+	ctx.t.tokenError = true;
+	assert.equal(await callback(ctx, 'atproto'), '/login?x=1&error=auth_failed');
+	ctx.t.tokenError = false;
+	await ctx.auth.api.startLogin({ handle: 'test.example.com', scope: 'atproto', returnTo });
+	assert.equal(
+		await callback(ctx, '', { error: 'access_denied' }),
+		'/login?x=1&error=auth_denied&error_code=access_denied'
+	);
+	// An upgrade that comes back without the permission asked for has an outcome but no code.
+	await login(ctx);
+	await ctx.auth.api.requestPermissions({ scope: POST, returnTo });
+	assert.equal(await callback(ctx, 'atproto'), '/login?x=1&error=permissions_missing');
+});
+test('a rejected authorization request reports the error code to startLogin and the login endpoint', async () => {
+	const ctx = await setup();
+	ctx.t.parError = 'invalid_scope';
+	await assert.rejects(
+		ctx.auth.api.startLogin({ handle: 'test.example.com', scope: 'atproto' }),
+		(e) => {
+			assert.equal(e.status, 400);
+			// SvelteKit 3 adds the status to the body, so compare the fields, not the whole object.
+			assert.equal(e.body.message, 'Unable to start authorization');
+			assert.equal(e.body.code, 'invalid_scope');
+			return true;
+		}
+	);
+	ctx.t.parError = 'account_locked_visit_evil_example';
+	await assert.rejects(
+		ctx.auth.api.startLogin({ handle: 'test.example.com', scope: 'atproto' }),
+		(e) => e.status === 400 && !('code' in e.body)
+	);
+	ctx.t.parError = undefined;
+	ctx.t.fetch = async () => { throw new Error('SCRIPTED NETWORK OUTAGE'); };
+	await assert.rejects(
+		ctx.auth.api.startLogin({ handle: 'test.example.com', scope: 'atproto' }),
+		(e) => {
+			assert.equal(e.body.message, 'Unable to start authorization');
+			assert.equal('code' in e.body, false);
+			return true;
+		}
+	);
+});
 test('missing concrete permission-set requirements are reported even if the include was requested', async () => {
-	const ctx = setup();
+	const ctx = await setup();
 	await login(ctx);
 	await ctx.auth.api.requestPermissions({
 		scope: INCLUDE,
@@ -189,7 +265,7 @@ test('missing concrete permission-set requirements are reported even if the incl
 	assert.equal(await callback(ctx, `atproto ${POST}`), '/?error=permissions_missing');
 });
 test('already granted concrete features skip even when legacy include history is unknown', async () => {
-	const ctx = setup(['atproto', INCLUDE, BLOB]);
+	const ctx = await setup(['atproto', INCLUDE, BLOB]);
 	await login(ctx, `atproto ${INCLUDE}`, `atproto ${POST}`);
 	delete ctx.sessions.data.get(DID).svelteAtproto;
 	assert.deepEqual(
@@ -205,20 +281,20 @@ test('already granted concrete features skip even when legacy include history is
 	);
 });
 test('declining an upgrade consumes state and preserves the existing session', async () => {
-	const ctx = setup();
+	const ctx = await setup();
 	await login(ctx);
 	const before = ctx.sessions.data.get(DID);
 	await ctx.auth.api.requestPermissions({ scope: POST, returnTo: '/compose?draft=1' });
 	assert.equal(
 		await callback(ctx, '', { error: 'access_denied' }),
-		'/compose?draft=1&error=auth_denied'
+		'/compose?draft=1&error=auth_denied&error_code=access_denied'
 	);
 	assert.equal(ctx.sessions.data.get(DID), before);
 	assert.equal((await restore(ctx)).did, DID);
 	assert.equal(ctx.states.data.size, 0);
 });
 test('a reduced upgrade grant is rejected before SDK replacement and the new token is revoked', async () => {
-	const ctx = setup();
+	const ctx = await setup();
 	await login(ctx, `atproto ${POST}`);
 	const before = ctx.sessions.data.get(DID);
 	await ctx.auth.api.requestPermissions({ scope: BLOB });
@@ -227,7 +303,7 @@ test('a reduced upgrade grant is rejected before SDK replacement and the new tok
 	assert.ok(ctx.t.requests.some((r) => r.path === '/revoke'));
 });
 test('upgrade conservation uses its grant snapshot even if a refresh removed the old record', async () => {
-	const ctx = setup();
+	const ctx = await setup();
 	await login(ctx, `atproto ${POST}`);
 	await ctx.auth.api.requestPermissions({ scope: BLOB });
 	ctx.sessions.data.delete(DID);
@@ -235,7 +311,7 @@ test('upgrade conservation uses its grant snapshot even if a refresh removed the
 	assert.equal(ctx.sessions.data.has(DID), false);
 });
 test('identity mismatch is rejected by the real SDK and never replaces the original account', async () => {
-	const ctx = setup();
+	const ctx = await setup();
 	await login(ctx);
 	await ctx.auth.api.requestPermissions({ scope: POST });
 	assert.equal(await callback(ctx, `atproto ${POST}`, { did: OTHER_DID }), '/?error=auth_failed');
@@ -243,7 +319,7 @@ test('identity mismatch is rejected by the real SDK and never replaces the origi
 	assert.equal(ctx.sessions.data.has(OTHER_DID), false);
 });
 test('scope changes retain old login; signed legacy scope cookie migrates the original request', async () => {
-	const ctx = setup();
+	const ctx = await setup();
 	await login(ctx, `atproto ${INCLUDE}`, `atproto ${POST}`);
 	delete ctx.sessions.data.get(DID).svelteAtproto;
 	await setSignedCookie(ctx.t.event.cookies, 'scope', `atproto ${INCLUDE}`, secret, { path: '/' });
@@ -256,7 +332,7 @@ test('scope changes retain old login; signed legacy scope cookie migrates the or
 	assert.equal(ctx.t.event.cookies.get('scope'), undefined);
 });
 test('unknown history does not assume today’s configured scopes were requested', async () => {
-	const ctx = setup();
+	const ctx = await setup();
 	await login(ctx, `atproto ${INCLUDE}`, `atproto ${POST}`);
 	delete ctx.sessions.data.get(DID).svelteAtproto;
 	assert.equal((await ctx.auth.api.getPermissions()).requestedScope, null);
@@ -269,7 +345,7 @@ test('unknown history does not assume today’s configured scopes were requested
 	]);
 });
 test('simultaneous flows have separate return paths and stale upgrades cannot remove newer requests', async () => {
-	const ctx = setup();
+	const ctx = await setup();
 	await login(ctx);
 	await ctx.auth.api.requestPermissions({ scope: POST, returnTo: '/first' });
 	const first = [...ctx.states.data.keys()].at(-1);
@@ -283,7 +359,7 @@ test('simultaneous flows have separate return paths and stale upgrades cannot re
 	assert.deepEqual(ctx.sessions.data.get(DID).svelteAtproto.requestedScope, ['atproto', POST]);
 });
 test('state replay and forged state are rejected without deleting a valid session', async () => {
-	const ctx = setup();
+	const ctx = await setup();
 	await login(ctx);
 	await ctx.auth.api.requestPermissions({ scope: POST });
 	const stateId = [...ctx.states.data.keys()].at(-1);
@@ -293,7 +369,7 @@ test('state replay and forged state are rejected without deleting a valid sessio
 	assert.equal((await restore(ctx)).did, DID);
 });
 test('transient refresh outage retains cookie and stored session for retry', async () => {
-	const ctx = setup();
+	const ctx = await setup();
 	await login(ctx);
 	ctx.sessions.data.get(DID).tokenSet.expires_at = 0;
 	ctx.t.tokenError = true;
@@ -303,8 +379,8 @@ test('transient refresh outage retains cookie and stored session for retry', asy
 	ctx.t.tokenError = false;
 	assert.equal((await restore(ctx)).did, DID);
 });
-test('SDK swallowing a transient store read does not clear the valid identity cookie', async () => {
-	const ctx = setup();
+test('SDK swallowing a transient store read does not clear the valid identity cookie', { skip: storeHooksSkipped }, async () => {
+	const ctx = await setup();
 	await login(ctx);
 	const get = ctx.sessions.get;
 	let failed = false;
@@ -319,8 +395,8 @@ test('SDK swallowing a transient store read does not clear the valid identity co
 	assert.equal((await readSessionCookie(ctx.t.event.cookies, resolveConfig(ctx.config))).did, DID);
 	assert.equal((await restore(ctx)).did, DID);
 });
-test('history read failure during refresh keeps the refreshed tokens instead of revoking them', async () => {
-	const ctx = setup();
+test('history read failure during refresh keeps the refreshed tokens instead of revoking them', { skip: storeHooksSkipped }, async () => {
+	const ctx = await setup();
 	await login(ctx);
 	ctx.sessions.data.get(DID).tokenSet.expires_at = 0;
 	const get = ctx.sessions.get;
@@ -338,7 +414,7 @@ test('history read failure during refresh keeps the refreshed tokens instead of 
 	assert.equal((await restore(ctx)).did, DID, 'refresh must preserve the cookie generation');
 });
 test('real revocation deletes the stored session and clears auth cookies', async () => {
-	const ctx = setup();
+	const ctx = await setup();
 	await login(ctx);
 	ctx.sessions.data.get(DID).tokenSet.expires_at = 0;
 	ctx.t.invalidGrant = true;
@@ -347,7 +423,7 @@ test('real revocation deletes the stored session and clears auth cookies', async
 	assert.equal(ctx.t.event.cookies.get('did'), undefined);
 });
 test('new state-bound return paths neither inherit nor consume legacy return cookies', async () => {
-	const ctx = setup();
+	const ctx = await setup();
 	ctx.t.event.cookies.set('oauth_return_to', '/legacy', { path: '/' });
 	await ctx.auth.api.startLogin({ handle: 'test.example.com', scope: 'atproto' });
 	assert.equal(await callback(ctx, 'atproto'), '/');
@@ -358,7 +434,7 @@ test('new state-bound return paths neither inherit nor consume legacy return coo
 	assert.equal(ctx.t.event.cookies.get('oauth_return_to'), '/legacy');
 });
 test('POST endpoints restore locals first, accept scope overrides, and reject malformed input', async () => {
-	const ctx = setup();
+	const ctx = await setup();
 	await login(ctx);
 	ctx.t.event.locals = {};
 	ctx.t.event.url = new URL('https://client.example.com/oauth/permissions');
@@ -380,7 +456,7 @@ test('POST endpoints restore locals first, accept scope overrides, and reject ma
 	assert.equal((await ctx.auth.handlers.permissions(ctx.t.event)).status, 400);
 });
 test('logout deletes session, request history, and cookies', async () => {
-	const ctx = setup();
+	const ctx = await setup();
 	await login(ctx);
 	await ctx.auth.api.logout();
 	assert.equal(ctx.sessions.data.has(DID), false);
@@ -399,7 +475,7 @@ test('adapter decorator delegates clear and rejects missing identity grants', as
 	assert.equal(store.data.size, 0);
 });
 test('legacy in-flight callbacks fail closed without replacing an existing session', async () => {
-	const ctx = setup();
+	const ctx = await setup();
 	await login(ctx, `atproto ${POST}`);
 	await ctx.auth.api.startLogin({ scope: 'atproto' });
 	[...ctx.states.data.values()].at(-1).userState = undefined;
@@ -409,7 +485,7 @@ test('legacy in-flight callbacks fail closed without replacing an existing sessi
 	assert.equal(ctx.sessions.data.get(DID), before);
 });
 test('concurrent callback commits serialize rather than losing a newer request union', async () => {
-	const ctx = setup();
+	const ctx = await setup();
 	await login(ctx);
 	await ctx.auth.api.requestPermissions({ scope: POST, returnTo: '/first' });
 	const first = [...ctx.states.data.keys()].at(-1);
@@ -441,7 +517,7 @@ test('concurrent callback commits serialize rather than losing a newer request u
 	assert.equal(results.filter((s) => !s.includes('auth_failed')).length, 1);
 });
 test('refresh in flight cannot overwrite a subsequently completed upgrade', async () => {
-	const ctx = setup();
+	const ctx = await setup();
 	await login(ctx);
 	await ctx.auth.api.requestPermissions({ scope: POST });
 	const state = [...ctx.states.data.keys()].at(-1);
@@ -469,7 +545,7 @@ test('refresh in flight cannot overwrite a subsequently completed upgrade', asyn
 	assert.equal(ctx.sessions.data.get(DID).tokenSet.scope, `atproto ${POST}`);
 });
 test('upgrade after signout fails and consumes its pending state', async () => {
-	const ctx = setup();
+	const ctx = await setup();
 	await login(ctx);
 	await ctx.auth.api.requestPermissions({ scope: POST });
 	const stateId = [...ctx.states.data.keys()].at(-1);
@@ -479,7 +555,7 @@ test('upgrade after signout fails and consumes its pending state', async () => {
 	assert.equal(ctx.sessions.data.has(DID), false);
 });
 test('an upgrade awaiting token exchange cannot recreate a session after logout', async () => {
-	const ctx = setup();
+	const ctx = await setup();
 	await login(ctx);
 	await ctx.auth.api.requestPermissions({ scope: POST });
 	const state = [...ctx.states.data.keys()].at(-1);
@@ -529,7 +605,7 @@ test('an upgrade awaiting token exchange cannot recreate a session after logout'
 });
 
 test('an old upgrade cannot replace a new login for the same DID after logout', async () => {
-	const ctx = setup();
+	const ctx = await setup();
 	await login(ctx);
 	await ctx.auth.api.requestPermissions({ scope: POST });
 	const stateId = [...ctx.states.data.keys()].at(-1);
@@ -541,8 +617,8 @@ test('an old upgrade cannot replace a new login for the same DID after logout', 
 	assert.equal(ctx.states.data.size, 0);
 });
 
-test('logout serializes with an upgrade commit already holding the session lock', async () => {
-	const ctx = setup();
+test('logout serializes with an upgrade commit already holding the session lock', { skip: storeHooksSkipped }, async () => {
+	const ctx = await setup();
 	await login(ctx);
 	await ctx.auth.api.requestPermissions({ scope: POST });
 	const entered = Promise.withResolvers(), released = Promise.withResolvers();
@@ -568,8 +644,8 @@ test('logout serializes with an upgrade commit already holding the session lock'
 	assert.equal(ctx.t.event.cookies.get('did'), undefined);
 });
 
-test('an upgrade waits for in-flight logout revocation and is rejected after deletion', async () => {
-	const ctx = setup();
+test('an upgrade arriving during logout revocation is rejected: the session is deleted first', async () => {
+	const ctx = await setup();
 	await login(ctx);
 	await ctx.auth.api.requestPermissions({ scope: POST });
 	const stateId = [...ctx.states.data.keys()].at(-1);
@@ -590,7 +666,8 @@ test('an upgrade waits for in-flight logout revocation and is rejected after del
 	const upgrade = callback(ctx, `atproto ${POST}`, { stateId });
 	try {
 		await new Promise((r) => setTimeout(r, 5));
-		assert.equal(ctx.sessions.data.get(DID).tokenSet.scope, 'atproto');
+		// Logout deletes under the session lock, then revokes remotely without holding it.
+		assert.equal(ctx.sessions.data.has(DID), false);
 	} finally {
 		released.resolve();
 	}
@@ -600,7 +677,7 @@ test('an upgrade waits for in-flight logout revocation and is rejected after del
 });
 
 test('failed remote revocation still deletes the session and invalidates upgrades', async () => {
-	const ctx = setup();
+	const ctx = await setup();
 	await login(ctx);
 	await ctx.auth.api.requestPermissions({ scope: POST });
 	const stateId = [...ctx.states.data.keys()].at(-1);
@@ -618,7 +695,7 @@ test('failed remote revocation still deletes the session and invalidates upgrade
 });
 
 test('login generation survives upgrades and refreshes; missing generations require re-login', async () => {
-	const ctx = setup();
+	const ctx = await setup();
 	await login(ctx);
 	const id = ctx.sessions.data.get(DID).svelteAtprotoSessionId;
 	assert.equal(typeof id, 'string');
@@ -626,6 +703,11 @@ test('login generation survives upgrades and refreshes; missing generations requ
 	assert.equal([...ctx.states.data.values()].at(-1).userState.sessionId, id);
 	assert.equal(await callback(ctx, `atproto ${POST}`), '/');
 	ctx.t.nextRefreshScope = `atproto ${POST}`;
+	// The session object restored before the upgrade belongs to the grant it replaced.
+	await assert.rejects(ctx.auth.api.getPermissions({ refresh: true }));
+	assert.equal(ctx.sessions.data.has(DID), true);
+	// The next request restores the upgraded grant under the same login generation.
+	await restore(ctx);
 	await ctx.auth.api.getPermissions({ refresh: true });
 	assert.equal(ctx.sessions.data.get(DID).svelteAtprotoSessionId, id);
 	delete ctx.sessions.data.get(DID).svelteAtprotoSessionId;
@@ -636,7 +718,7 @@ test('login generation survives upgrades and refreshes; missing generations requ
 });
 
 test('concurrent callbacks for the same state exchange the code only once', async () => {
-	const ctx = setup();
+	const ctx = await setup();
 	await login(ctx);
 	await ctx.auth.api.requestPermissions({ scope: POST });
 	const state = [...ctx.states.data.keys()].at(-1);
@@ -661,7 +743,7 @@ test('concurrent callbacks for the same state exchange the code only once', asyn
 	);
 });
 test('mounted POST endpoints reject cross-origin requests without changing authorization', async () => {
-	const ctx = setup();
+	const ctx = await setup();
 	await login(ctx);
 	const before = ctx.sessions.data.get(DID);
 	ctx.t.event.request = new Request('https://client.example.com/oauth/permissions', {
@@ -674,7 +756,7 @@ test('mounted POST endpoints reject cross-origin requests without changing autho
 	assert.equal(ctx.sessions.data.get(DID), before);
 });
 test('custom production metadata/JWKS paths are used consistently', async () => {
-	const ctx = setup();
+	const ctx = await setup();
 	const pair = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, [
 		'sign',
 		'verify'

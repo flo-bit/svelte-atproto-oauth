@@ -66,8 +66,15 @@ async function startOauthFlow(
 		body: JSON.stringify(body)
 	});
 	if (!res.ok) {
-		const err = (await res.json().catch(() => ({}))) as { message?: string; error?: string };
-		throw new Error(err.message ?? err.error ?? `Login failed (${res.status})`);
+		const err = (await res.json().catch(() => ({}))) as {
+			message?: string;
+			error?: string;
+			code?: string;
+		};
+		// `code` is the authorization server's OAuth error (for example `invalid_scope`), when it gave one.
+		throw Object.assign(new Error(err.message ?? err.error ?? `Login failed (${res.status})`), {
+			code: typeof err.code === 'string' ? err.code : undefined
+		});
 	}
 	const data = (await res.json()) as { url?: string | null };
 	if (data.url === null) return null;
@@ -127,13 +134,19 @@ export async function requestPermissions(
 /**
  * Log out. POSTs to the lib's logout endpoint (revokes server-side session
  * and clears cookies), then redirects the browser to `/`.
+ *
+ * Rejects, without redirecting, when the request failed or the server did not answer with
+ * success (offline, session store unreachable, any other error): the person may still be signed
+ * in, and can try again. Catch it and say so.
  */
 export async function logout(options: LogoutOptions = {}): Promise<void> {
 	const path = options.logoutPath ?? DEFAULT_LOGOUT_PATH;
+	let response: Response;
 	try {
-		await fetch(path, { method: 'POST' });
-	} catch (e) {
-		console.error('[atproto-oauth/client] logout request failed:', e);
+		response = await fetch(path, { method: 'POST' });
+	} catch (cause) {
+		throw new Error('Logout failed', { cause });
 	}
+	if (!response.ok) throw new Error('Logout failed');
 	if (typeof window !== 'undefined') window.location.href = '/';
 }

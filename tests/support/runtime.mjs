@@ -1,3 +1,4 @@
+import { fakeD1 } from './d1.mjs';
 export const DID = 'did:plc:aaaaaaaaaaaaaaaaaaaaaaaa';
 export const OTHER_DID = 'did:plc:bbbbbbbbbbbbbbbbbbbbbbbb';
 export const POST = 'repo:app.example.post';
@@ -17,6 +18,98 @@ export function memoryStore() {
 		},
 		clear: async () => data.clear()
 	};
+}
+/** The stored columns derived from a session, as the store writes them. */
+function d1Columns(session) {
+	const number = (value) => (Number.isFinite(value) ? Math.trunc(value) : null);
+	return [
+		JSON.stringify(session),
+		number(session.svelteAtprotoGrant?.issuedAt),
+		number(session.svelteAtprotoGrant?.refreshedAt),
+		number(session.tokenSet?.expires_at),
+		session.authMethod?.method === 'private_key_jwt' ? 1 : 0,
+		session.tokenSet?.iss ?? null
+	];
+}
+/**
+ * The D1 store on an in-memory SQLite (see d1.mjs), with the `data` view the suites use to
+ * inspect and edit stored sessions. An object handed out by `data.get` stays the same object
+ * until the store writes that session, and edits made to it in place are written back before
+ * the next query, as if the row had been edited.
+ */
+export async function d1Store(options, shared) {
+	const { d1Sessions, d1SessionSchema } = await import('../../src/server/stores/d1.ts');
+	const db = shared ?? fakeD1();
+	db.sqlite.exec(d1SessionSchema());
+	const sql = db.sqlite;
+	const store = d1Sessions(() => db, options);
+	const stored = (did) =>
+		sql.prepare('SELECT session_json FROM oauth_sessions WHERE did = ?').get(did)?.session_json ?? null;
+	const put = (did, session) =>
+		sql.prepare(
+			`INSERT INTO oauth_sessions (did, session_json, issued_at, refreshed_at,
+				access_token_expires_at, confidential, issuer, written_at)
+			VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, CAST(unixepoch('subsec') * 1000 AS INTEGER))
+			ON CONFLICT(did) DO UPDATE SET session_json = ?2, issued_at = ?3, refreshed_at = ?4,
+				access_token_expires_at = ?5, confidential = ?6, issuer = ?7`
+		).run(did, ...d1Columns(session));
+	const views = new Map();
+	const sync = () => {
+		for (const [did, view] of views) {
+			if (stored(did) !== view.json) views.delete(did);
+			else if (JSON.stringify(view.value) !== view.json) {
+				put(did, view.value);
+				view.json = JSON.stringify(view.value);
+			}
+		}
+	};
+	if (!shared) db.sync = sync;
+	const dids = () => {
+		sync();
+		return sql.prepare('SELECT did FROM oauth_sessions WHERE session_json IS NOT NULL').all().map((row) => row.did);
+	};
+	store.db = db;
+	/** The stored lease, to inspect or to expire as the passing of time would. */
+	store.leaseOf = (did) => {
+		const row = sql.prepare('SELECT lease_id, lease_expires_at FROM oauth_sessions WHERE did = ?').get(did);
+		return row?.lease_id ? { id: row.lease_id, expiresAt: row.lease_expires_at } : undefined;
+	};
+	store.expireLease = (did) =>
+		void sql.prepare('UPDATE oauth_sessions SET lease_expires_at = 0 WHERE did = ?').run(did);
+	store.row = (did) => {
+		sync();
+		const row = sql.prepare('SELECT * FROM oauth_sessions WHERE did = ?').get(did);
+		return row && { ...row };
+	};
+	store.data = {
+		get(did) {
+			sync();
+			const json = stored(did);
+			if (json === null) return undefined;
+			if (views.get(did)?.json !== json) views.set(did, { json, value: JSON.parse(json) });
+			return views.get(did).value;
+		},
+		has: (did) => (sync(), stored(did) !== null),
+		set(did, session) {
+			sync();
+			views.delete(did);
+			put(did, session);
+		},
+		delete(did) {
+			views.delete(did);
+			sql.prepare('DELETE FROM oauth_sessions WHERE did = ?').run(did);
+		},
+		keys: () => dids()[Symbol.iterator](),
+		get size() {
+			return dids().length;
+		}
+	};
+	return store;
+}
+/** `ATPROTO_TEST_SESSIONS=d1` reruns a suite against the D1 store. */
+export const d1Mode = process.env.ATPROTO_TEST_SESSIONS === 'd1';
+export async function sessionStore() {
+	return d1Mode ? d1Store() : memoryStore();
 }
 export function cookies() {
 	const values = new Map();
@@ -98,7 +191,13 @@ export function browserRuntime() {
 	};
 	return t;
 }
+// A session store with its own lock wraps the transport, so the SDK shim's default never applies.
+const realFetch = globalThis.fetch;
+function scriptedGlobalFetch() {
+	globalThis.fetch = (...args) => (globalThis.authTest?.fetch ?? realFetch)(...args);
+}
 export function nodeRuntime() {
+	scriptedGlobalFetch();
 	const t = (globalThis.authTest = {
 		did: DID,
 		requests: [],
@@ -139,6 +238,8 @@ export function nodeRuntime() {
 				)
 			: new URLSearchParams(text);
 		t.requests.push({ path, body, headers: request.headers });
+		if (path === '/par' && t.parError)
+			return Response.json({ error: t.parError, error_description: 'TEST-ONLY secret detail' }, { status: 400 });
 		if (path === '/par')
 			return Response.json({ request_uri: `urn:scripted:${t.requests.length}`, expires_in: 600 });
 		if (path === '/revoke') return new Response(null, { status: 200 });

@@ -65,4 +65,31 @@ test('client helper rejects malformed endpoint responses and HTTP errors', async
 		requestPermissions('repo:app.example.post'),
 		/invalid_authorization_request/
 	);
+	globalThis.fetch = async () =>
+		Response.json({ message: 'Unable to start authorization', code: 'invalid_scope' }, { status: 400 });
+	await assert.rejects(login('test.example.com'), (e) => e.code === 'invalid_scope');
+});
+test('logout redirects when signed out, and rejects when the server could not sign out', async () => {
+	const { logout } = await import('../src/client/index.ts');
+	runtime();
+	globalThis.fetch = async (path, options) => {
+		assert.deepEqual([path, options.method], ['/oauth/logout', 'POST']);
+		return Response.json({ ok: true });
+	};
+	window.location.href = '/account';
+	await logout();
+	assert.equal(window.location.href, '/');
+	window.location.href = '/account';
+	const failures = [
+		async () => Response.json({ message: 'Unable to sign out. Try again.' }, { status: 503 }),
+		async () => new Response('Internal Error', { status: 500 }),
+		async () => new Response(null, { status: 502 }),
+		async () => Response.json({ error: 'cross_origin_request' }, { status: 403 }),
+		async () => { throw new TypeError('Failed to fetch'); }
+	];
+	for (const failure of failures) {
+		globalThis.fetch = failure;
+		await assert.rejects(logout(), /Logout failed/);
+		assert.equal(window.location.href, '/account', 'maybe still signed in: stay on the page');
+	}
 });

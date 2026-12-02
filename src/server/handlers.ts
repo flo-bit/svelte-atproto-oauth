@@ -14,6 +14,7 @@ import {
 import { createApi, type LoginInput, type PermissionInput } from './api.js';
 import type { ResolvedConfig } from './config.js';
 import { clientRequestLock } from './lock.js';
+import { oauthErrorCode } from './error-code.js';
 
 async function readInput(request: Request): Promise<Record<string, unknown>> {
 	if (request.headers.get('content-type')?.includes('application/json')) {
@@ -48,13 +49,17 @@ function validateInput(body: Record<string, unknown>): void {
 
 function errorReturnTo(
 	returnTo: string,
-	outcome: 'auth_denied' | 'auth_failed' | 'permissions_missing'
+	outcome: 'auth_denied' | 'auth_failed' | 'permissions_missing',
+	code?: string
 ): string {
 	const destination = new URL(returnTo, 'https://return.invalid');
 	destination.searchParams.set('error', outcome);
+	// A return path can carry the code of an earlier attempt; it must not describe this one.
+	if (code) destination.searchParams.set('error_code', code);
+	else destination.searchParams.delete('error_code');
 	// Dot-segment normalization can turn a local path into a scheme-relative Location.
 	return safeReturnTo(destination.pathname + destination.search + destination.hash) ??
-		`/?error=${outcome}`;
+		`/?error=${outcome}${code ? `&error_code=${code}` : ''}`;
 }
 
 function crossOrigin(event: RequestEvent): boolean {
@@ -119,10 +124,11 @@ export function createHandlers(config: ResolvedConfig) {
 			// New sessions keep request history next to the tokens. No scope equality cookie is needed.
 			cookies.delete(COOKIE_SCOPE, { path: '/' });
 		} catch {
-			// SDK logs/errors can contain secrets. Return only a fixed, non-sensitive outcome.
-			const outcome =
-				url.searchParams.get('error') === 'access_denied' ? 'auth_denied' : 'auth_failed';
-			redirect(303, errorReturnTo(returnTo, outcome));
+			// SDK logs/errors can contain secrets. Return only a fixed outcome, plus the code the
+			// authorization server reported to this browser-bound flow (never its description).
+			const code = oauthErrorCode(url.searchParams.get('error'));
+			const outcome = code === 'access_denied' ? 'auth_denied' : 'auth_failed';
+			redirect(303, errorReturnTo(returnTo, outcome, code));
 		}
 		if (missingPermissions) {
 			redirect(303, errorReturnTo(returnTo, 'permissions_missing'));

@@ -8,6 +8,7 @@ import type { Did } from '@atcute/lexicons';
 import { building, dev } from '$app/env';
 import { normalizeScope, validateScope } from '../permissions/index.js';
 import { localRequestLock, type RequestLock } from './lock.js';
+import type { GrantLifetimesOption } from './grant.js';
 import { createActorResolver, networkFetch, type IdentityOptions } from '../network/index.js';
 
 export type SessionsStore = Store<Did, StoredSession>;
@@ -108,8 +109,15 @@ export interface AtprotoAuthConfig extends IdentityOptions {
 
 	/** Coordinates refreshes, authorization commits, and logout. Default is process-local.
 	 * Multi-instance deployments need a distributed lock AND a strongly consistent session store.
+	 * A session store with its own lock (`cloudflareD1Sessions`) does not use this for sessions.
 	 */
 	requestLock?: RequestLock;
+
+	/**
+	 * Limits assumed by `api.getGrantInfo()` for an authorization server, in milliseconds.
+	 * Servers do not publish them; the default is what the reference PDS applies.
+	 */
+	grantLifetimes?: GrantLifetimesOption;
 }
 
 export interface ResolvedConfig {
@@ -134,6 +142,7 @@ export interface ResolvedConfig {
 	resolveSessions: () => AnyStore;
 	resolveStates: () => AnyStore;
 	requestLock: RequestLock;
+	grantLifetimes: GrantLifetimesOption | undefined;
 }
 
 const DEFAULT_DOH = 'https://mozilla.cloudflare-dns.com/dns-query';
@@ -219,6 +228,7 @@ export function resolveConfig(c: AtprotoAuthConfig): ResolvedConfig {
 		scopeString: scope.join(' '),
 		resolveSessions: asFactory(sessions, memSessions, 'sessions'),
 		resolveStates: asFactory(states, memStates, 'states'),
-		requestLock: c.requestLock ?? localRequestLock
+		requestLock: c.requestLock ?? localRequestLock,
+		grantLifetimes: c.grantLifetimes
 	};
 }

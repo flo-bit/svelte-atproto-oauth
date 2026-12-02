@@ -12,8 +12,15 @@ export interface AuthorizationHistory {
 	version: 1;
 	requestedScope: string[];
 }
+/** When this app received the grant and last rotated its tokens (this server's clock, ms). */
+export interface GrantTimes {
+	/** Absent for sessions stored before this was recorded. */
+	issuedAt?: number;
+	refreshedAt?: number;
+}
 export type SessionWithHistory = StoredSession & {
 	svelteAtproto?: AuthorizationHistory;
+	svelteAtprotoGrant?: GrantTimes;
 	/** Login generation: survives refreshes/upgrades, but not logout or a new login. */
 	svelteAtprotoSessionId?: string;
 };
@@ -119,18 +126,35 @@ export function authorizationSessions(
 						)
 							throw new AuthorizationUpgradeError('reduced_grant');
 					}
+					// Every completed authorization, upgrades included, is a new grant at the server.
+					const now = Date.now();
 					await store.set(did, {
 						...session,
 						svelteAtproto: { version: 1, requestedScope: flow.requestedScope },
+						svelteAtprotoGrant: { issuedAt: now, refreshedAt: now },
 						svelteAtprotoSessionId: flow.sessionId ?? crypto.randomUUID()
 					} as SessionWithHistory);
 				} else if (flow === null) {
 					// Legacy in-flight callback: its original request is unknown, unlike a refresh.
 					const { svelteAtproto: _history, ...withoutHistory } = session as SessionWithHistory;
-					await store.set(did, { ...withoutHistory, svelteAtprotoSessionId: crypto.randomUUID() } as SessionWithHistory);
+					const now = Date.now();
+					await store.set(did, {
+						...withoutHistory,
+						svelteAtprotoGrant: { issuedAt: now, refreshedAt: now },
+						svelteAtprotoSessionId: crypto.randomUUID()
+					} as SessionWithHistory);
 				} else {
+					const before = previous?.svelteAtprotoGrant;
+					const rotated =
+						previous?.tokenSet.refresh_token !== session.tokenSet.refresh_token ||
+						previous?.tokenSet.access_token !== session.tokenSet.access_token;
+					const refreshedAt = rotated ? Date.now() : before?.refreshedAt;
 					await store.set(did, {
 						...session,
+						svelteAtprotoGrant: {
+							...(before?.issuedAt !== undefined ? { issuedAt: before.issuedAt } : {}),
+							...(refreshedAt !== undefined ? { refreshedAt } : {})
+						},
 						...(previous?.svelteAtproto ? { svelteAtproto: previous.svelteAtproto } : {}),
 						...(previous?.svelteAtprotoSessionId
 							? { svelteAtprotoSessionId: previous.svelteAtprotoSessionId } : {})

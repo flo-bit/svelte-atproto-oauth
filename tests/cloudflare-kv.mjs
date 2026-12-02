@@ -470,3 +470,116 @@ test('built dist has no deprecated $app/environment imports and no static cloudf
 		);
 	}
 });
+
+// ---- cloudflareD1Sessions: the same binding lookup, for the D1 session store ----
+
+const { fakeD1, fakeD1Session } = await import('./support/d1.mjs');
+const { SESSION_COORDINATOR } = await import('../src/server/session-lock.ts');
+const { d1SessionSchema } = await import('../src/server/stores/d1.ts');
+const D1_SESSION = { tokenSet: { sub: DID, iss: 'https://as.example.com', refresh_token: 'TEST-ONLY-r', expires_at: Date.now() + 3600_000 } };
+const migrated = () => {
+	const db = fakeD1();
+	db.sqlite.exec(d1SessionSchema());
+	return db;
+};
+
+test('cloudflareD1Sessions(name) resolves from event.platform.env (Kit 2) and cloudflare:workers (Kit 3)', withEnvState(async () => {
+	setSvelteEnv({ dev: false });
+	globalThis.__sveltekit_cloudflare_platform = undefined;
+	const kit2 = migrated();
+	const reqEvent = event();
+	reqEvent.platform = { env: { OAUTH_DB: kit2 } };
+	globalThis.authTest = { event: reqEvent };
+	const first = await freshCloudflareModule();
+	const store = first.cloudflareD1Sessions('OAUTH_DB')();
+	assert.equal(typeof store[SESSION_COORDINATOR].begin, 'function', 'a store with its own lock');
+	await store.set(DID, D1_SESSION);
+	assert.deepEqual(await store.get(DID), D1_SESSION);
+	assert.equal(kit2.sqlite.prepare('SELECT count(*) AS n FROM oauth_sessions').get().n, 1);
+
+	const kit3 = migrated();
+	globalThis.__testEnableWorkersModule = true;
+	globalThis.__testWorkersEnv = { OAUTH_DB: kit3 };
+	globalThis.authTest = { event: event() };
+	const second = await freshCloudflareModule();
+	const lazy = second.cloudflareD1Sessions('OAUTH_DB', { table: 'oauth_sessions' })();
+	await lazy.set(DID, D1_SESSION);
+	assert.equal(kit3.sqlite.prepare('SELECT count(*) AS n FROM oauth_sessions').get().n, 1);
+	// A deployed database is never altered: without the migration the error says what is missing.
+	globalThis.__testWorkersEnv = { OAUTH_DB: fakeD1() };
+	await assert.rejects(second.cloudflareD1Sessions('OAUTH_DB')().get(DID), second.D1SessionSchemaError);
+}));
+
+test('cloudflareD1Sessions(name) uses the local D1 of the platform proxy in vite dev and preview, creating the table', withEnvState(async () => {
+	for (const devMode of [true, false]) {
+		setSvelteEnv({ dev: devMode });
+		const local = fakeD1();
+		globalThis.authTest = { event: event() };
+		globalThis.__sveltekit_cloudflare_platform = { env: { OAUTH_DB: local } };
+		const { cloudflareD1Sessions } = await freshCloudflareModule();
+		const store = cloudflareD1Sessions('OAUTH_DB')();
+		await store.set(DID, D1_SESSION);
+		assert.deepEqual(await cloudflareD1Sessions('OAUTH_DB')().get(DID), D1_SESSION);
+		assert.equal(local.sqlite.prepare('SELECT count(*) AS n FROM oauth_sessions').get().n, 1, 'stored in the database, not in memory');
+		// A second OAuth client with its own table in the same local database gets its table too.
+		const other = cloudflareD1Sessions('OAUTH_DB', { table: 'oauth_sessions_other' })();
+		await other.set(DID, D1_SESSION);
+		assert.equal(local.sqlite.prepare('SELECT count(*) AS n FROM oauth_sessions_other').get().n, 1);
+	}
+}));
+
+test('cloudflareD1Sessions(name): a missing binding outside dev fails every use with its own error, never falling back to memory', withEnvState(async () => {
+	setSvelteEnv({ dev: false });
+	globalThis.authTest = { event: event() };
+	globalThis.__sveltekit_cloudflare_platform = undefined;
+	globalThis.__testEnableWorkersModule = false;
+	const errors = [];
+	const origError = console.error;
+	console.error = (...args) => errors.push(args.join(' '));
+	try {
+		const { cloudflareD1Sessions, CloudflareD1BindingError } = await freshCloudflareModule();
+		const store = cloudflareD1Sessions('OAUTH_DB')();
+		const missing = (e) => e instanceof CloudflareD1BindingError && e.bindingName === 'OAUTH_DB';
+		await assert.rejects(store.get(DID), missing);
+		await assert.rejects(store.set(DID, D1_SESSION), missing);
+		await assert.rejects(store.delete(DID), missing);
+		await assert.rejects(store[SESSION_COORDINATOR].begin(DID), missing, 'not reported as a busy or unavailable lock');
+		// Through the library: the app's own call sees the same error.
+		nodeRuntime();
+		globalThis.authTest.event = event();
+		const pair = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']);
+		const jwk = { ...(await crypto.subtle.exportKey('jwk', pair.privateKey)), kid: 'test-key', alg: 'ES256' };
+		const auth = createAtprotoAuth({ cookieSecret: 'TEST-ONLY-secret', origin: 'https://client.example.com', clientAssertionKey: JSON.stringify(jwk), sessions: cloudflareD1Sessions('OAUTH_DB') });
+		await assert.rejects(auth.api.getGrantInfo(DID), missing);
+		await assert.rejects(auth.api.restoreSession(DID), missing);
+		assert.equal(errors.length, 1, 'logged once');
+		assert.match(errors[0], /OAUTH_DB/);
+	} finally {
+		console.error = origError;
+	}
+}));
+
+test('cloudflareD1Sessions: dev without a binding warns and uses memory; a KV namespace or a withSession() object is refused', withEnvState(async () => {
+	setSvelteEnv({ dev: true });
+	globalThis.authTest = { event: event() };
+	globalThis.__sveltekit_cloudflare_platform = { env: { OAUTH_DB: mockKV() } };
+	const warnings = [];
+	const origWarn = console.warn;
+	console.warn = (...args) => warnings.push(args.join(' '));
+	try {
+		const { cloudflareD1Sessions } = await freshCloudflareModule();
+		assert.equal(cloudflareD1Sessions('OAUTH_DB')(), undefined, 'a binding of another kind is not a database');
+		assert.equal(cloudflareD1Sessions('OAUTH_DB')(), undefined);
+		assert.equal(warnings.length, 1);
+		assert.match(warnings[0], /kept in memory/);
+		setSvelteEnv({ building: true });
+		assert.equal(cloudflareD1Sessions('OTHER_DB')(), undefined);
+		assert.equal(warnings.length, 1, 'quiet during the build');
+		assert.throws(() => cloudflareD1Sessions(mockKV()), TypeError);
+		const db = migrated();
+		await cloudflareD1Sessions(db).set(DID, D1_SESSION);
+		assert.throws(() => cloudflareD1Sessions(fakeD1Session(db)), /withSession/, 'refused when created, not at the first query');
+	} finally {
+		console.warn = origWarn;
+	}
+}));

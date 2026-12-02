@@ -1,4 +1,14 @@
 import type { Store } from '@atcute/oauth-node-client';
+import type { CoordinatedSessionStore } from '../session-lock.js';
+import {
+	assertPrimary,
+	DEFAULT_D1_SESSION_TABLE,
+	d1Sessions,
+	d1SessionSchema,
+	isD1DatabaseLike,
+	type D1DatabaseLike,
+	type D1SessionOptions
+} from './d1.js';
 import { building, dev } from '$app/env';
 import { getRequestEvent } from '$app/server';
 
@@ -63,11 +73,15 @@ function isKVNamespaceLike(value: unknown): value is KVNamespaceLike {
 	);
 }
 
-function readBinding(env: EnvRecord | undefined, bindingName: string): KVNamespaceLike | undefined {
+function readBinding<T = KVNamespaceLike>(
+	env: EnvRecord | undefined,
+	bindingName: string,
+	accept: (value: unknown) => value is T = isKVNamespaceLike as (value: unknown) => value is T
+): T | undefined {
 	if (!env) return undefined;
 	try {
 		const value = env[bindingName];
-		return isKVNamespaceLike(value) ? value : undefined;
+		return accept(value) ? value : undefined;
 	} catch {
 		// Adapter virtual modules throw when accessed during prerender/build.
 		return undefined;
@@ -126,13 +140,32 @@ function lookupBindingSync(bindingName: string): KVNamespaceLike | undefined {
 	);
 }
 
+function lookupD1Sync(bindingName: string): { db: D1DatabaseLike; local: boolean } | undefined {
+	let platformEnv: EnvRecord | undefined;
+	try {
+		platformEnv = (getRequestEvent().platform as unknown as { env?: EnvRecord } | undefined)?.env;
+	} catch {
+		// Outside a SvelteKit request context (build, prerender, a scheduled handler).
+	}
+	// `vite dev` and `vite preview` run in Node; the adapter exposes Wrangler's local bindings.
+	const proxy = (
+		globalThis as { __sveltekit_cloudflare_platform?: { env?: EnvRecord } }
+	).__sveltekit_cloudflare_platform;
+	const deployed =
+		readBinding(platformEnv, bindingName, isD1DatabaseLike) ??
+		readBinding(workersEnv, bindingName, isD1DatabaseLike);
+	if (deployed) return { db: deployed, local: !!proxy || dev };
+	const local = readBinding(proxy?.env, bindingName, isD1DatabaseLike);
+	return local && { db: local, local: true };
+}
+
 function warnMissingBindingOnce(bindingName: string): void {
 	if (warnedMissingBindings.has(bindingName)) return;
 	warnedMissingBindings.add(bindingName);
 	console.error(
-		`[atproto-oauth] Cloudflare KV binding "${bindingName}" is not available outside dev. ` +
+		`[atproto-oauth] Cloudflare binding "${bindingName}" is not available outside dev. ` +
 			'Add it to wrangler.jsonc and deploy with @sveltejs/adapter-cloudflare, ' +
-			'or pass a KVNamespace directly.'
+			'or pass the binding directly.'
 	);
 }
 
@@ -245,3 +278,112 @@ export function cloudflareKV<K extends string, V>(
 	}
 	return new CloudflareKVStore<K, V>(arg, opts.ttl);
 }
+
+export class CloudflareD1BindingError extends Error {
+	readonly bindingName: string;
+
+	constructor(bindingName: string) {
+		super(
+			`atproto-oauth: Cloudflare D1 binding "${bindingName}" is not available. ` +
+				'Add it to d1_databases in wrangler.jsonc and deploy with ' +
+				'@sveltejs/adapter-cloudflare, or pass the D1Database directly.'
+		);
+		this.name = 'CloudflareD1BindingError';
+		this.bindingName = bindingName;
+	}
+}
+
+// Local databases only (`vite dev`, `vite preview`): create the table on first use, so the app
+// runs before `wrangler d1 migrations apply --local` did. A deployed database is never altered.
+// One database can hold several tables (one per OAuth client or network).
+const devSchemaReady = new WeakMap<object, Map<string, Promise<void>>>();
+function withDevSchema(db: D1DatabaseLike, table: string | undefined): Promise<D1DatabaseLike> {
+	const name = table ?? DEFAULT_D1_SESSION_TABLE;
+	let tables = devSchemaReady.get(db);
+	if (!tables) devSchemaReady.set(db, (tables = new Map()));
+	let ready = tables.get(name);
+	if (!ready) {
+		const created = (async () => void (await db.prepare(d1SessionSchema(table)).all()))();
+		tables.set(name, (ready = created));
+		created.catch(() => tables.delete(name));
+	}
+	return ready.then(() => db);
+}
+
+const warnedMemorySessions = new Set<string>();
+
+/**
+ * Strongly consistent session store with a distributed, fenced refresh lock, in a D1 database.
+ * Use it for `sessions` only; keep `states` in KV. The database should hold nothing else and
+ * needs the table from `d1SessionSchema()`.
+ *
+ * - `cloudflareD1Sessions(bindingName)` resolves the binding like `cloudflareKV(name)` does:
+ *   `event.platform.env` (SvelteKit 2), `cloudflare:workers` `env` (SvelteKit 3), or the
+ *   adapter's local platform proxy in `vite dev`/`vite preview`, where it is a real local D1
+ *   (the table is created there on first use). In dev a missing binding falls back to the
+ *   in-memory default with a warning; outside dev every use rejects with
+ *   `CloudflareD1BindingError`, never with a fallback.
+ * - `cloudflareD1Sessions(database)` takes the `D1Database` binding itself. A `withSession()`
+ *   object is refused with a `TypeError` right here: it may read from a replica.
+ */
+export function cloudflareD1Sessions(
+	bindingName: string,
+	opts?: D1SessionOptions
+): () => CoordinatedSessionStore | undefined;
+export function cloudflareD1Sessions(
+	database: D1DatabaseLike,
+	opts?: D1SessionOptions
+): CoordinatedSessionStore;
+export function cloudflareD1Sessions(
+	arg: string | D1DatabaseLike,
+	opts: D1SessionOptions = {}
+): CoordinatedSessionStore | (() => CoordinatedSessionStore | undefined) {
+	if (typeof arg !== 'string') {
+		if (!isD1DatabaseLike(arg)) {
+			throw new TypeError(
+				'atproto-oauth: cloudflareD1Sessions() expected a D1Database binding or binding name'
+			);
+		}
+		// A withSession() object is a mistake in the app's setup: say so at startup.
+		assertPrimary(arg);
+		return d1Sessions(() => arg, opts);
+	}
+	return () => {
+		const found = lookupD1Sync(arg);
+		if (found)
+			return d1Sessions(
+				() => (found.local ? withDevSchema(found.db, opts.table) : found.db),
+				opts
+			);
+		if (dev || building) {
+			if (dev && !building && !warnedMemorySessions.has(arg)) {
+				warnedMemorySessions.add(arg);
+				console.warn(
+					`[atproto-oauth] D1 binding "${arg}" not found in dev: OAuth sessions are kept in memory.`
+				);
+			}
+			return undefined;
+		}
+		return d1Sessions(async () => {
+			let db = lookupD1Sync(arg)?.db;
+			if (!db && !workersEnvLoaded) {
+				await loadWorkersEnv();
+				db = readBinding(workersEnv, arg, isD1DatabaseLike);
+			}
+			if (!db) {
+				warnMissingBindingOnce(arg);
+				throw new CloudflareD1BindingError(arg);
+			}
+			return db;
+		}, opts);
+	};
+}
+
+export {
+	d1SessionSchema,
+	pruneD1Sessions,
+	D1SessionSchemaError,
+	D1_SESSION_RETENTION_DAYS,
+	DEFAULT_D1_SESSION_TABLE
+} from './d1.js';
+export type { D1DatabaseLike, D1SessionOptions } from './d1.js';
