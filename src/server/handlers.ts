@@ -54,7 +54,9 @@ function errorReturnTo(
 ): string {
 	const destination = new URL(returnTo, 'https://return.invalid');
 	destination.searchParams.set('error', outcome);
+	// A return path can carry the code of an earlier attempt; it must not describe this one.
 	if (code) destination.searchParams.set('error_code', code);
+	else destination.searchParams.delete('error_code');
 	// Dot-segment normalization can turn a local path into a scheme-relative Location.
 	return safeReturnTo(destination.pathname + destination.search + destination.hash) ??
 		`/?error=${outcome}${code ? `&error_code=${code}` : ''}`;

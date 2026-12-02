@@ -196,8 +196,9 @@ test('callback passes the authorization server error code through, never its des
 		await callback(ctx, '', { error: 'access_denied' }),
 		'/?error=auth_denied&error_code=access_denied'
 	);
-	// Not a code: free text, markup or an over-long value is dropped.
-	for (const bad of ['Invalid Scope', '<script>', 'a'.repeat(65)]) {
+	// Only codes from the OAuth specifications pass: free text, markup, and well-formed text of
+	// the authorization server's own choosing are dropped.
+	for (const bad of ['Invalid Scope', '<script>', 'a'.repeat(65), 'account_locked_visit_evil_example', 'constructor']) {
 		await ctx.auth.api.startLogin({ handle: 'test.example.com', scope: 'atproto' });
 		assert.equal(await callback(ctx, '', { error: bad }), '/?error=auth_failed');
 	}
@@ -205,6 +206,24 @@ test('callback passes the authorization server error code through, never its des
 	await ctx.auth.api.startLogin({ handle: 'test.example.com', scope: 'atproto' });
 	ctx.t.tokenError = true;
 	assert.equal(await callback(ctx, 'atproto'), '/?error=auth_failed');
+});
+test('a retry from an error page does not carry the earlier attempt’s error code along', async () => {
+	const ctx = await setup();
+	// The login helper returns to the current URL, which still shows the first failure.
+	const returnTo = '/login?x=1&error=auth_failed&error_code=invalid_scope';
+	await ctx.auth.api.startLogin({ handle: 'test.example.com', scope: 'atproto', returnTo });
+	ctx.t.tokenError = true;
+	assert.equal(await callback(ctx, 'atproto'), '/login?x=1&error=auth_failed');
+	ctx.t.tokenError = false;
+	await ctx.auth.api.startLogin({ handle: 'test.example.com', scope: 'atproto', returnTo });
+	assert.equal(
+		await callback(ctx, '', { error: 'access_denied' }),
+		'/login?x=1&error=auth_denied&error_code=access_denied'
+	);
+	// An upgrade that comes back without the permission asked for has an outcome but no code.
+	await login(ctx);
+	await ctx.auth.api.requestPermissions({ scope: POST, returnTo });
+	assert.equal(await callback(ctx, 'atproto'), '/login?x=1&error=permissions_missing');
 });
 test('a rejected authorization request reports the error code to startLogin and the login endpoint', async () => {
 	const ctx = await setup();
@@ -216,6 +235,11 @@ test('a rejected authorization request reports the error code to startLogin and 
 			assert.deepEqual(e.body, { message: 'Unable to start authorization', code: 'invalid_scope' });
 			return true;
 		}
+	);
+	ctx.t.parError = 'account_locked_visit_evil_example';
+	await assert.rejects(
+		ctx.auth.api.startLogin({ handle: 'test.example.com', scope: 'atproto' }),
+		(e) => e.status === 400 && !('code' in e.body)
 	);
 	ctx.t.parError = undefined;
 	ctx.t.fetch = async () => { throw new Error('SCRIPTED NETWORK OUTAGE'); };
