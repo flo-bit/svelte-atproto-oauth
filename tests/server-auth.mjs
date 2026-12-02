@@ -233,7 +233,9 @@ test('a rejected authorization request reports the error code to startLogin and 
 		ctx.auth.api.startLogin({ handle: 'test.example.com', scope: 'atproto' }),
 		(e) => {
 			assert.equal(e.status, 400);
-			assert.deepEqual(e.body, { message: 'Unable to start authorization', code: 'invalid_scope' });
+			// SvelteKit 3 adds the status to the body, so compare the fields, not the whole object.
+			assert.equal(e.body.message, 'Unable to start authorization');
+			assert.equal(e.body.code, 'invalid_scope');
 			return true;
 		}
 	);
@@ -247,7 +249,8 @@ test('a rejected authorization request reports the error code to startLogin and 
 	await assert.rejects(
 		ctx.auth.api.startLogin({ handle: 'test.example.com', scope: 'atproto' }),
 		(e) => {
-			assert.deepEqual(e.body, { message: 'Unable to start authorization' });
+			assert.equal(e.body.message, 'Unable to start authorization');
+			assert.equal('code' in e.body, false);
 			return true;
 		}
 	);
