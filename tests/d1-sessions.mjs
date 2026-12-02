@@ -621,7 +621,49 @@ test('a write that never arrived is reported as failed', async () => {
 	await assert.rejects(ctx.b.api.restoreSession(DID), lockError('unavailable'));
 	ctx.db.intercept = null;
 	assert.equal(refreshToken(ctx), before, 'nothing false was stored');
-	// The known limit: the new token was received and could not be stored, so the SDK revoked it.
+	// The known limit: the new token was received and could not be stored. The stored refresh
+	// token is used now, so the next refresh ends the grant.
+	assert.deepEqual(ctx.pds.stats.revokeRequests, [], 'the SDK’s revocation of the new token was not sent');
+	assert.equal(ctx.pds.alive(), true);
+	assert.equal(await ctx.a.api.restoreSession(DID, { refresh: true }), null);
+	assert.equal(ctx.pds.stats.replays, 1);
+	assert.equal(ctx.pds.alive(), false);
+});
+
+// Second review, finding 9.1. The write is in, but no reply and no read gets through. The SDK
+// then revokes the new token. Sent, that request would end a grant that is stored and in use.
+test('a write that went in while the database answered nothing does not get its grant revoked', async () => {
+	const ctx = await setup();
+	await login(ctx);
+	expire(ctx);
+	let down = false, queries = 0;
+	ctx.db.intercept = async (statements, run) => {
+		if (!down && !isWrite(statements)) return run();
+		if (!down) run();
+		down = true;
+		queries++;
+		throw new Error('TEST database unreachable');
+	};
+	await assert.rejects(ctx.b.api.restoreSession(DID), lockError('unavailable'));
+	assert.ok(queries >= 6, 'four writes, then reads');
+	ctx.db.intercept = null;
+	assert.deepEqual(ctx.pds.stats.revokeRequests, [], 'no revocation left the process');
+	assert.equal(ctx.pds.alive(), true);
+	assert.equal(refreshToken(ctx), ctx.pds.current().refresh, 'the stored session is the live one');
+	const restored = await ctx.a.api.restoreSession(DID);
+	assert.equal((await ping(restored.session)).status, 200);
+});
+
+test('a login whose session could not be stored is still revoked', async () => {
+	const ctx = await setup();
+	ctx.db.intercept = async (statements, run) => {
+		if (!isWrite(statements)) return run();
+		throw new Error('TEST database unreachable');
+	};
+	ctx.t.did = DID;
+	await ctx.a.api.startLogin({ handle: 'test.example.com', scope: 'atproto' });
+	assert.equal(await finish(ctx, ctx.t.event, 'atproto'), '/?error=auth_failed');
+	assert.equal(ctx.pds.stats.revoked, 1, 'nobody holds that grant: revoking it is right');
 	assert.equal(ctx.pds.alive(), false);
 });
 

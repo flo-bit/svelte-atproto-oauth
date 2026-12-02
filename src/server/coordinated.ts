@@ -1,6 +1,7 @@
 import type { Did } from '@atcute/lexicons';
 import type { Store, StoredSession } from '@atcute/oauth-node-client';
 import type { SessionWithHistory } from './authorization.js';
+import { grantKey } from './session-cookie.js';
 import {
 	MAX_SESSION_WAIT_MS,
 	SessionLockError,
@@ -46,6 +47,8 @@ export function coordinate(
 	transport: typeof globalThis.fetch
 ) {
 	const active = new Map<Did, SessionLease>();
+	/** Refreshed tokens of which it is not known whether they were stored. See `fetch`. */
+	const unconfirmed = new Set<string>();
 	const queues = new Map<Did, Promise<unknown>>();
 
 	/** One operation per account at a time in this client, so `active` is unambiguous. */
@@ -117,7 +120,21 @@ export function coordinate(
 		async set(did, session) {
 			const lease = active.get(did);
 			if (!lease) throw new Error('atproto-oauth: session write outside its lock');
-			await lease.set(session as SessionWithHistory);
+			const before = lease.session;
+			try {
+				await lease.set(session as SessionWithHistory);
+			} catch (error) {
+				// A refresh (same grant, new tokens) whose write got no answer at all.
+				if (
+					error instanceof SessionLockError && error.reason === 'unavailable' &&
+					before && grantKey(before) === grantKey(session) &&
+					before.tokenSet.refresh_token !== session.tokenSet.refresh_token
+				) {
+					for (const token of [session.tokenSet.refresh_token, session.tokenSet.access_token])
+						if (token) unconfirmed.add(token);
+				}
+				throw error;
+			}
 		},
 		async delete(did) {
 			const lease = active.get(did);
@@ -156,6 +173,12 @@ export function coordinate(
 			return transport(input, init);
 		const request = new Request(input, init);
 		const body = new URLSearchParams(await request.clone().text());
+		// The SDK revokes a refreshed token it could not store (RFC 7009: a form post with
+		// `token`). When the store gave no answer, the write may well be in: revoking would end
+		// a grant that is stored and in use. And if it is not in, the token is lost either way,
+		// so the request has no use. It is answered here as the server would, and not sent.
+		if (!body.has('grant_type') && unconfirmed.has(body.get('token') ?? ''))
+			return new Response(null, { status: 200 });
 		if (body.get('grant_type') !== 'refresh_token') return transport(request);
 		const token = body.get('refresh_token');
 		const lease = [...active.values()].find(
