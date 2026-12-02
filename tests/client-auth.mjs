@@ -69,3 +69,14 @@ test('client helper rejects malformed endpoint responses and HTTP errors', async
 		Response.json({ message: 'Unable to start authorization', code: 'invalid_scope' }, { status: 400 });
 	await assert.rejects(login('test.example.com'), (e) => e.code === 'invalid_scope');
 });
+test('logout redirects when signed out, and rejects when the server could not sign out', async () => {
+	const { logout } = await import('../src/client/index.ts');
+	runtime({ ok: true });
+	window.location.href = '/account';
+	await logout();
+	assert.equal(window.location.href, '/');
+	window.location.href = '/account';
+	globalThis.fetch = async () => Response.json({ message: 'Unable to sign out. Try again.' }, { status: 503 });
+	await assert.rejects(logout(), /Logout failed/);
+	assert.equal(window.location.href, '/account', 'still signed in: stay on the page');
+});

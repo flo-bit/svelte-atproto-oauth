@@ -134,13 +134,18 @@ export async function requestPermissions(
 /**
  * Log out. POSTs to the lib's logout endpoint (revokes server-side session
  * and clears cookies), then redirects the browser to `/`.
+ *
+ * Rejects, without redirecting, when the server answers that it could not sign out (its session
+ * store was unreachable): the person is still signed in and can try again.
  */
 export async function logout(options: LogoutOptions = {}): Promise<void> {
 	const path = options.logoutPath ?? DEFAULT_LOGOUT_PATH;
+	let response: Response | undefined;
 	try {
-		await fetch(path, { method: 'POST' });
+		response = await fetch(path, { method: 'POST' });
 	} catch (e) {
 		console.error('[atproto-oauth/client] logout request failed:', e);
 	}
+	if (response?.status === 503) throw new Error('Logout failed');
 	if (typeof window !== 'undefined') window.location.href = '/';
 }

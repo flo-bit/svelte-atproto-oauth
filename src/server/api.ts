@@ -193,39 +193,50 @@ export function createApi(config: ResolvedConfig) {
 		}
 	}
 
+	/**
+	 * Deletes the stored session, then revokes the grant at the authorization server, then clears
+	 * the cookies. If the stored session could not be deleted, nothing is cleared and this throws
+	 * 503: the account would otherwise stay usable through `restoreSession(did)` while the person
+	 * believes they signed out. A failed revocation is logged and does not fail the logout.
+	 */
 	async function logout(): Promise<{ ok: true }> {
 		const event = getRequestEvent();
 		const identity = await readSessionCookie(event.cookies, config);
 		const did = identity?.did;
 		if (identity && did) {
+			// Delete under the lock, then revoke from a private copy: a slow authorization server
+			// must not hold the lock, and a failed deletion or revocation must not prevent the other.
+			let stored: SessionWithHistory | undefined;
+			let deleted = true;
 			try {
-				// Delete under the lock, then revoke from a private copy: a slow authorization
-				// server must not hold the lock, and a failed deletion or revocation must not
-				// prevent the other.
-				let stored: SessionWithHistory | undefined;
-				try {
-					await withSession(config, did, async (tx) => {
-						const current = await tx.get();
-						if (current?.svelteAtprotoSessionId !== identity.sessionId) return;
-						stored = current;
-						await tx.delete();
-					}, { patient: true });
-				} finally {
-					if (stored) {
-						let copy: SessionWithHistory | undefined = stored;
-						await createOAuthClient(config, undefined, (_name, operation) => operation(), {
-							store: {
-								get: async () => copy,
-								set: async (_did, next) => void (copy = next as SessionWithHistory),
-								delete: async () => void (copy = undefined),
-								clear: async () => void (copy = undefined)
-							}
-						}).revoke(did);
-					}
-				}
-			} catch {
-				console.warn('atproto-oauth: session revocation failed');
+				await withSession(config, did, async (tx) => {
+					const current = await tx.get();
+					if (current?.svelteAtprotoSessionId !== identity.sessionId) return;
+					stored = current;
+					await tx.delete();
+				}, { patient: true });
+			} catch (e) {
+				deleted = false;
+				console.warn(
+					`atproto-oauth: logout could not delete the stored session (${e instanceof Error ? e.name : typeof e})`
+				);
 			}
+			if (stored) {
+				try {
+					let copy: SessionWithHistory | undefined = stored;
+					await createOAuthClient(config, undefined, (_name, operation) => operation(), {
+						store: {
+							get: async () => copy,
+							set: async (_did, next) => void (copy = next as SessionWithHistory),
+							delete: async () => void (copy = undefined),
+							clear: async () => void (copy = undefined)
+						}
+					}).revoke(did);
+				} catch {
+					console.warn('atproto-oauth: session revocation failed');
+				}
+			}
+			if (!deleted) error(503, 'Unable to sign out. Try again.');
 		}
 		clearAuthCookies(event.cookies);
 		return { ok: true };

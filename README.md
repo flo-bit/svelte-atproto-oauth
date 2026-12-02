@@ -133,11 +133,13 @@ atproto.api.startLogin({ handle?, signup?, scope?, returnTo? })  // → { url }
 atproto.api.requestPermissions({ scope, requirements?, previousScope?, returnTo? }) // → { url: string | null }
 atproto.api.getPermissions({ refresh? }) // → { did, requestedScope, grantedScope }
 atproto.api.can({ type: 'repo', collection, action: 'create' }) // → boolean
-atproto.api.logout()              // revokes session + clears cookies
+atproto.api.logout()              // deletes the stored session, revokes it, clears cookies
 atproto.api.getSession()          // → { did, session, client } from event.locals
 atproto.api.restoreSession(did)   // → { did, session, client } | null, for any stored account
 atproto.api.getGrantInfo(did)     // → issue/refresh times and lifetime estimates, or null
 ```
+
+`logout()` deletes the stored session first and revokes the grant at the authorization server afterwards. If the stored session could not be deleted (session store unreachable, lock busy) it throws a 503 and leaves the cookies in place, so the person is not told they signed out while `restoreSession(did)` would still work; the `/client` `logout()` helper rejects in that case instead of redirecting. A failed revocation is logged and does not fail the logout.
 
 `returnTo` must be a local absolute path (for example `/compose?draft=1`); unsafe paths are rejected. It is stored per authorization flow, so tabs cannot overwrite each other's destinations. The hook delivers cookie changes on intercepted responses, including logout deletions.
 
