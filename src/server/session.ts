@@ -40,7 +40,7 @@ export async function restoreSession(
 	const { did } = identity;
 
 	try {
-		const oauth = createOAuthClient(config, undefined, undefined, { identity });
+		const oauth = createOAuthClient(config, undefined, undefined, { identity, pinned: true });
 		const session = await oauth.restore(did);
 		const savedScope = await getSignedCookie(event.cookies, COOKIE_SCOPE, config.cookieSecret);
 		if (savedScope !== null) {

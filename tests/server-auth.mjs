@@ -699,6 +699,11 @@ test('login generation survives upgrades and refreshes; missing generations requ
 	assert.equal([...ctx.states.data.values()].at(-1).userState.sessionId, id);
 	assert.equal(await callback(ctx, `atproto ${POST}`), '/');
 	ctx.t.nextRefreshScope = `atproto ${POST}`;
+	// The session object restored before the upgrade belongs to the grant it replaced.
+	await assert.rejects(ctx.auth.api.getPermissions({ refresh: true }));
+	assert.equal(ctx.sessions.data.has(DID), true);
+	// The next request restores the upgraded grant under the same login generation.
+	await restore(ctx);
 	await ctx.auth.api.getPermissions({ refresh: true });
 	assert.equal(ctx.sessions.data.get(DID).svelteAtprotoSessionId, id);
 	delete ctx.sessions.data.get(DID).svelteAtprotoSessionId;

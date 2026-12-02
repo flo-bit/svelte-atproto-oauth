@@ -10,7 +10,7 @@ import { createActorResolver } from '../network/index.js';
 import type { ResolvedConfig } from './config.js';
 import { authorizationSessions, type AuthorizationState } from './authorization.js';
 import { clientRequestLock, type RequestLock } from './lock.js';
-import { boundStore, type SessionCookie } from './session-cookie.js';
+import { boundStore, pinnedStore, type SessionCookie } from './session-cookie.js';
 import { sessionCoordinator } from './session-lock.js';
 import { coordinate } from './coordinated.js';
 
@@ -19,6 +19,8 @@ export interface ClientOptions {
 	identity?: SessionCookie;
 	/** Use this store as is, for work that already holds the session lock. */
 	store?: Store<Did, StoredSession>;
+	/** For restored sessions: keep the client on the grant it first reads (see `pinnedStore`). */
+	pinned?: boolean;
 }
 
 function sessionDid(name: string): Did | undefined {
@@ -33,8 +35,10 @@ export function createOAuthClient(
 	options: ClientOptions = {}
 ): OAuthClient {
 	const raw = (options.store ?? config.resolveSessions()) as Store<Did, StoredSession>;
-	const bind = (store: Store<Did, StoredSession>) =>
-		options.identity ? boundStore(store, options.identity) : store;
+	const bind = (store: Store<Did, StoredSession>) => {
+		const pinned = options.pinned ? pinnedStore(store) : store;
+		return options.identity ? boundStore(pinned, options.identity) : pinned;
+	};
 	const coordinator = options.store ? undefined : sessionCoordinator(raw);
 	let sessions: Store<Did, StoredSession>;
 	let fetch = config.fetch;

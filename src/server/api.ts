@@ -240,8 +240,12 @@ export function createApi(config: ResolvedConfig) {
 	 * expired). Throws when that is not known, for example on a network or storage failure or
 	 * when the session lock is busy: retry those.
 	 *
+	 * The returned session stays tied to the grant it was restored from: after a new login or a
+	 * permission upgrade its requests fail, and it never touches the grant that replaced its own.
+	 * Restore again per request instead of keeping it.
+	 *
 	 * Safe next to the account's own requests only as far as the session store is: use a store
-	 * with its own lock (`cloudflareSessions`) on multi-instance deployments.
+	 * with its own lock (`cloudflareD1Sessions`) on multi-instance deployments.
 	 */
 	async function restoreSession(
 		did: Did,
@@ -249,7 +253,9 @@ export function createApi(config: ResolvedConfig) {
 	): Promise<{ did: Did; session: OAuthSession; client: Client } | null> {
 		if (!isDid(did)) throw new TypeError('Expected a DID');
 		try {
-			const session = await createOAuthClient(config).restore(did, {
+			const session = await createOAuthClient(config, undefined, undefined, {
+				pinned: true
+			}).restore(did, {
 				refresh: options.refresh ? true : 'auto'
 			});
 			return { did, session, client: new Client({ handler: session }) };
