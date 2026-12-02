@@ -5,7 +5,7 @@ import {
 	type StoredState
 } from '@atcute/oauth-node-client';
 import type { Did } from '@atcute/lexicons';
-import { dev } from '$app/environment';
+import { building, dev } from '$app/env';
 import { normalizeScope, validateScope } from '../permissions/index.js';
 import { localRequestLock, type RequestLock } from './lock.js';
 import { createActorResolver, networkFetch, type IdentityOptions } from '../network/index.js';
@@ -22,9 +22,9 @@ export type AnyStore = Store<string, any>;
 
 /**
  * A store value, a factory returning a store, or a factory returning
- * undefined to fall back to the library's in-memory default. Useful for
- * conditional patterns: "use Cloudflare KV when the binding exists,
- * memory otherwise."
+ * undefined to fall back to the library's in-memory default in dev. Outside
+ * dev, a factory returning undefined/null throws rather than silently falling
+ * back to memory.
  */
 type StoreOrFactory<S> = S | (() => S | undefined | null);
 
@@ -148,10 +148,21 @@ const DEV_COOKIE_SECRET = 'dev-cookie-secret-not-for-production';
 const DEFAULT_STATE_TTL_MS = 10 * 60 * 1000;
 const DEFAULT_SCOPE = 'atproto';
 
-function asFactory<S extends AnyStore>(s: StoreOrFactory<S>, fallback: S): () => S {
+function asFactory<S extends AnyStore>(
+	s: StoreOrFactory<S>,
+	fallback: S,
+	label: 'sessions' | 'states'
+): () => S {
 	if (typeof s === 'function') {
 		const fn = s as () => S | undefined | null;
-		return () => fn() ?? fallback;
+		return () => {
+			const store = fn();
+			if (store) return store;
+			if (dev || building) return fallback;
+			const message = `atproto-oauth: ${label} store factory returned undefined outside dev`;
+			console.error(`[atproto-oauth] ${message}`);
+			throw new Error(message);
+		};
 	}
 	return () => s;
 }
@@ -206,8 +217,8 @@ export function resolveConfig(c: AtprotoAuthConfig): ResolvedConfig {
 		cookieMaxAge: c.cookieMaxAge ?? DEFAULT_MAX_AGE,
 		scope,
 		scopeString: scope.join(' '),
-		resolveSessions: asFactory(sessions, memSessions),
-		resolveStates: asFactory(states, memStates),
+		resolveSessions: asFactory(sessions, memSessions, 'sessions'),
+		resolveStates: asFactory(states, memStates, 'states'),
 		requestLock: c.requestLock ?? localRequestLock
 	};
 }

@@ -15,8 +15,9 @@ const { createAtprotoAuth } = await import('../src/server/index.ts');
 const { resolveConfig } = await import('../src/server/config.ts');
 const { createOAuthClient } = await import('../src/server/oauth.ts');
 const { restoreSession } = await import('../src/server/session.ts');
-const { setSignedCookie, getSignedCookie } = await import('../src/server/cookie.ts');
+const { setSignedCookie } = await import('../src/server/cookie.ts');
 const { authorizationSessions } = await import('../src/server/authorization.ts');
+const { readSessionCookie } = await import('../src/server/session-cookie.ts');
 const secret = 'TEST-ONLY-cookie-secret';
 function setup(scope = ['atproto', POST, INCLUDE, BLOB]) {
 	const t = nodeRuntime();
@@ -176,7 +177,7 @@ test('callback error redirects preserve local encoded paths, queries, and fragme
 test('legacy callback error return cookies cannot normalize into external redirects', async () => {
 	const ctx = setup();
 	ctx.t.event.cookies.set('oauth_return_to', '/a/..//evil.example');
-	assert.equal(await callback(ctx, '', { stateId: 'unknown', error: 'access_denied' }), '/?error=auth_denied');
+	assert.equal(await callback(ctx, '', { stateId: 'unknown', error: 'access_denied' }), '/?error=auth_failed');
 });
 test('missing concrete permission-set requirements are reported even if the include was requested', async () => {
 	const ctx = setup();
@@ -238,7 +239,7 @@ test('identity mismatch is rejected by the real SDK and never replaces the origi
 	await login(ctx);
 	await ctx.auth.api.requestPermissions({ scope: POST });
 	assert.equal(await callback(ctx, `atproto ${POST}`, { did: OTHER_DID }), '/?error=auth_failed');
-	assert.equal(await getSignedCookie(ctx.t.event.cookies, 'did', secret), DID);
+	assert.equal((await readSessionCookie(ctx.t.event.cookies, resolveConfig(ctx.config))).did, DID);
 	assert.equal(ctx.sessions.data.has(OTHER_DID), false);
 });
 test('scope changes retain old login; signed legacy scope cookie migrates the original request', async () => {
@@ -297,7 +298,7 @@ test('transient refresh outage retains cookie and stored session for retry', asy
 	ctx.sessions.data.get(DID).tokenSet.expires_at = 0;
 	ctx.t.tokenError = true;
 	assert.equal((await restore(ctx)).did, null);
-	assert.equal(await getSignedCookie(ctx.t.event.cookies, 'did', secret), DID);
+	assert.equal((await readSessionCookie(ctx.t.event.cookies, resolveConfig(ctx.config))).did, DID);
 	assert.equal(ctx.sessions.data.has(DID), true);
 	ctx.t.tokenError = false;
 	assert.equal((await restore(ctx)).did, DID);
@@ -315,7 +316,7 @@ test('SDK swallowing a transient store read does not clear the valid identity co
 		return get(did);
 	};
 	assert.equal((await restore(ctx)).did, null);
-	assert.equal(await getSignedCookie(ctx.t.event.cookies, 'did', secret), DID);
+	assert.equal((await readSessionCookie(ctx.t.event.cookies, resolveConfig(ctx.config))).did, DID);
 	assert.equal((await restore(ctx)).did, DID);
 });
 test('history read failure during refresh keeps the refreshed tokens instead of revoking them', async () => {
@@ -333,7 +334,8 @@ test('history read failure during refresh keeps the refreshed tokens instead of 
 	assert.equal(ctx.t.requests.some((r) => r.path === '/revoke'), false);
 	const stored = ctx.sessions.data.get(DID);
 	assert.ok(stored.tokenSet.expires_at > Date.now());
-	assert.equal(stored.svelteAtproto, undefined);
+	assert.deepEqual(stored.svelteAtproto.requestedScope, ['atproto']);
+	assert.equal((await restore(ctx)).did, DID, 'refresh must preserve the cookie generation');
 });
 test('real revocation deletes the stored session and clears auth cookies', async () => {
 	const ctx = setup();
@@ -352,8 +354,8 @@ test('new state-bound return paths neither inherit nor consume legacy return coo
 	assert.equal(ctx.t.event.cookies.get('oauth_return_to'), '/legacy');
 	await ctx.auth.api.startLogin({ scope: 'atproto' });
 	[...ctx.states.data.values()].at(-1).userState = undefined;
-	assert.equal(await callback(ctx, 'atproto'), '/legacy');
-	assert.equal(ctx.t.event.cookies.get('oauth_return_to'), undefined);
+	assert.equal(await callback(ctx, 'atproto'), '/?error=auth_failed');
+	assert.equal(ctx.t.event.cookies.get('oauth_return_to'), '/legacy');
 });
 test('POST endpoints restore locals first, accept scope overrides, and reject malformed input', async () => {
 	const ctx = setup();
@@ -396,15 +398,15 @@ test('adapter decorator delegates clear and rejects missing identity grants', as
 	await decorated.clear();
 	assert.equal(store.data.size, 0);
 });
-test('legacy in-flight callback never substitutes today’s configuration for unknown request history', async () => {
+test('legacy in-flight callbacks fail closed without replacing an existing session', async () => {
 	const ctx = setup();
 	await login(ctx, `atproto ${POST}`);
 	await ctx.auth.api.startLogin({ scope: 'atproto' });
 	[...ctx.states.data.values()].at(-1).userState = undefined;
 	await setSignedCookie(ctx.t.event.cookies, 'scope', `atproto ${POST}`, secret, { path: '/' });
-	assert.equal(await callback(ctx, 'atproto'), '/');
-	assert.equal((await ctx.auth.api.getPermissions()).requestedScope, null);
-	assert.equal(ctx.t.event.cookies.get('scope'), undefined);
+	const before = ctx.sessions.data.get(DID);
+	assert.equal(await callback(ctx, 'atproto'), '/?error=auth_failed');
+	assert.equal(ctx.sessions.data.get(DID), before);
 });
 test('concurrent callback commits serialize rather than losing a newer request union', async () => {
 	const ctx = setup();
@@ -615,7 +617,7 @@ test('failed remote revocation still deletes the session and invalidates upgrade
 	assert.equal(await callback(ctx, `atproto ${POST}`, { stateId }), '/?error=auth_failed');
 });
 
-test('login generation survives upgrades and refreshes; legacy assignment does not invent history', async () => {
+test('login generation survives upgrades and refreshes; missing generations require re-login', async () => {
 	const ctx = setup();
 	await login(ctx);
 	const id = ctx.sessions.data.get(DID).svelteAtprotoSessionId;
@@ -628,11 +630,9 @@ test('login generation survives upgrades and refreshes; legacy assignment does n
 	assert.equal(ctx.sessions.data.get(DID).svelteAtprotoSessionId, id);
 	delete ctx.sessions.data.get(DID).svelteAtprotoSessionId;
 	delete ctx.sessions.data.get(DID).svelteAtproto;
-	await ctx.auth.api.requestPermissions({ scope: BLOB });
-	const legacy = ctx.sessions.data.get(DID);
-	assert.equal(typeof legacy.svelteAtprotoSessionId, 'string');
-	assert.equal(legacy.svelteAtproto, undefined);
-	assert.equal([...ctx.states.data.values()].at(-1).userState.sessionId, legacy.svelteAtprotoSessionId);
+	await assert.rejects(ctx.auth.api.requestPermissions({ scope: BLOB }), (error) => error.status === 401);
+	assert.equal((await restore(ctx)).did, null);
+	assert.equal(ctx.t.event.cookies.get('did'), undefined);
 });
 
 test('concurrent callbacks for the same state exchange the code only once', async () => {

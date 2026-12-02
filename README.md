@@ -12,7 +12,7 @@ For one-shot setup of a fresh SvelteKit project, use the [`@svelte-atproto/sv`](
 npx sv add @svelte-atproto
 ```
 
-Supports SvelteKit 2 and 3 with Svelte 5.
+Supports SvelteKit 2 (`>=2.63.0`) and 3 with Svelte 5.
 
 ## Quick start (manual)
 
@@ -137,6 +137,10 @@ atproto.api.getSession()          // → { did, session, client } from event.loc
 ```
 
 `returnTo` must be a local absolute path (for example `/compose?draft=1`); unsafe paths are rejected. It is stored per authorization flow, so tabs cannot overwrite each other's destinations. The hook delivers cookie changes on intercepted responses, including logout deletions.
+
+Every server login, signup, and permission upgrade is bound to the initiating browser with a random, HttpOnly, SameSite=Lax cookie (10-minute lifetime; Secure and `__Host-` prefixed in production). Separate cookies let parallel flows complete in either order. Callbacks must return to the same browser and app host; copying a callback URL to another browser is rejected before code exchange without consuming the original flow. Allow cookies and preserve `Set-Cookie` headers when proxying auth endpoints.
+
+Signed session cookies include a login-generation identifier and a server-checked expiry, not just a DID. Restoration and SDK token reads require the stored generation to match. Logout and a subsequent login cannot revive an old cookie, and a stale cookie cannot log out the replacement session. Session storage remains keyed by DID: a new login for the same DID replaces that account's previous login, including in other browsers. Permission upgrades and token refreshes preserve the current generation. These guarantees require the locking and storage consistency described below.
 
 `POST /oauth/login` accepts `scope` in JSON or repeated form fields. `POST /oauth/permissions` accepts `{ scope, requirements?, previousScope?, returnTo? }` and returns `{ url: string | null }`.
 
@@ -285,7 +289,9 @@ Only explicit `insufficient_scope`/`InsufficientScope` errors on 401/403 respons
 
 ### Upgrading existing apps
 
-Valid sessions no longer sign out just because configured scopes change. Legacy server scope cookies migrate automatically. Existing browser sessions acquire a login generation when starting their first upgrade, without inventing requested-scope history. Browser callbacks must return to the initiating tab with its pending authorization intact; callbacks without that state and old unbound upgrade flows fail closed and must be restarted. If an incremental request raises `PermissionHistoryUnavailableError`, provide `previousScope` with the known original request, or explicitly log in with the full desired scope; expanded sets cannot safely reconstruct legacy history.
+**Server security upgrade:** existing DID-only session cookies are deliberately rejected; users must sign in again. In-flight authorization flows without a browser binding must also be restarted. Do not add a compatibility fallback that accepts old cookies or callbacks: it would preserve the vulnerabilities this change closes. No store migration, secret rotation, or new binding is required. Deploy the new version to every instance; older instances still accept the old cookies. This does not solve eventual consistency or distributed-lock requirements.
+
+Generation-bound sessions do not sign out just because configured scopes change. Legacy server scope-history cookies can still migrate for an otherwise valid generation-bound session. Existing browser sessions acquire a login generation when starting their first upgrade, without inventing requested-scope history. Browser callbacks must return to the initiating tab with its pending authorization intact; callbacks without that state and old unbound upgrade flows fail closed and must be restarted. If an incremental request raises `PermissionHistoryUnavailableError`, provide `previousScope` with the known original request, or explicitly log in with the full desired scope; expanded sets cannot safely reconstruct legacy history.
 
 Removing a declaration does not revoke existing access. An upgrade retaining a no-longer-declared token fails validation rather than silently dropping it. Loopback client IDs embed scopes, so changing declarations during development can still invalidate old refresh tokens.
 
@@ -477,7 +483,7 @@ Or implement your own — anything matching atcute's `Store<K, V>` interface wor
 
 For multiple workers, configure `requestLock(name, operation)` with a distributed lock and use strongly consistent session storage. Cloudflare KV is eventually consistent: a lock alone does not make its read-modify-write operations atomic. State storage must also support timely, single-use callback consumption.
 
-`cloudflareKV` accepts either a binding name (looks it up via `getRequestEvent().platform.env`) or a `KVNamespace` directly.
+`cloudflareKV` accepts either a binding name or a `KVNamespace` directly. Name-based lookups (`cloudflareKV('OAUTH_SESSIONS')`) resolve `event.platform.env` on SvelteKit 2 and `cloudflare:workers` `env` on SvelteKit 3 / `@sveltejs/adapter-cloudflare` 8 (including Vite's local platform proxy in dev/preview). In dev, a missing binding falls back to in-memory storage; outside dev, missing bindings log an error and reject with `CloudflareKVBindingError` instead of silently falling back to memory. When passing a binding directly from `cloudflare:workers`, wrap it in a function (`() => cloudflareKV(env.OAUTH_SESSIONS)`) because Worker bindings are unavailable during build/prerender.
 
 ## CLI
 

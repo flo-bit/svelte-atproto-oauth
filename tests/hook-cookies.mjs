@@ -6,6 +6,9 @@ import { nodeRuntime, memoryStore, event, DID, POST } from './support/runtime.mj
 const { createAtprotoAuth } = await import('../src/server/index.ts');
 const { setSignedCookie } = await import('../src/server/cookie.ts');
 const { withCookieHeaders } = await import('../src/server/response-cookies.ts');
+const { setFlowCookie } = await import('../src/server/flow-cookie.ts');
+const { writeSessionCookie } = await import('../src/server/session-cookie.ts');
+const { resolveConfig } = await import('../src/server/config.ts');
 // Use SvelteKit's actual cookie jar/serializer, not a mock that writes headers eagerly.
 const { get_cookies, add_cookies_to_headers } = await import(
 	new URL('../runtime/server/cookie.js', import.meta.resolve('@sveltejs/kit')).href
@@ -126,6 +129,27 @@ test('cookie bridge preserves existing headers, defaults, encoding, and last-wri
 	assert.equal(e.cookies, jar.cookies);
 });
 
+test('production auth cookies are HttpOnly, Secure, SameSite=Lax, and host-only', async () => {
+	const ctx = setup();
+	const { e } = request(ctx, '/oauth/login');
+	const config = { ...resolveConfig({ cookieSecret: secret }), dev: false };
+	const response = await withCookieHeaders(e, async () => {
+		setFlowCookie(e.cookies, 'test-state', 'a'.repeat(64), config.dev);
+		await writeSessionCookie(e.cookies, config, DID, 'test-generation');
+		return Response.json({ ok: true });
+	});
+	const headers = response.headers.getSetCookie();
+	assert.equal(headers.length, 2);
+	assert.ok(headers.some((header) => header.startsWith('__Host-atproto_oauth_test-state=')));
+	for (const header of headers) {
+		assert.match(header, /Path=\//);
+		assert.match(header, /HttpOnly/);
+		assert.match(header, /Secure/);
+		assert.match(header, /SameSite=Lax/);
+		assert.doesNotMatch(header, /Domain=/);
+	}
+});
+
 test('cookie bridge supports immutable response headers', async () => {
 	const ctx = setup();
 	const { e, jar } = request(ctx, '/oauth/login');
@@ -155,7 +179,7 @@ test('cookie bridge restores the original methods after returned and thrown resp
 	assert.equal(e.cookies.delete, remove);
 });
 
-test('state-bound return paths survive separate cookie-free login requests and reversed callbacks', async () => {
+test('per-flow browser cookies reach the client and support reversed callbacks', async () => {
 	const ctx = setup();
 	const flows = [];
 	for (const returnTo of ['/organizer?draft=1', '/survey?name=hello%20world']) {
@@ -163,22 +187,25 @@ test('state-bound return paths survive separate cookie-free login requests and r
 		const response = await mounted(ctx, e);
 		assert.equal(response.status, 200);
 		assert.ok((await response.json()).url);
-		assert.deepEqual(response.headers.getSetCookie(), []);
-		flows.push({ state: [...ctx.states.data.keys()].at(-1), returnTo });
+		const headers = response.headers.getSetCookie();
+		assert.equal(headers.length, 1);
+		assert.match(headers[0], /Max-Age=600; Path=\/; HttpOnly; SameSite=Lax/);
+		flows.push({ state: [...ctx.states.data.keys()].at(-1), returnTo, cookie: headers[0].split(';')[0] });
 	}
+	const cookie = flows.map((flow) => flow.cookie).join('; ');
 	for (const { state, returnTo } of flows.reverse()) {
 		ctx.t.tokens.set(state, { scope: 'atproto' });
-		const { e, jar } = request(ctx, `/oauth/callback?state=${state}&code=${state}&iss=https://as.example.com`);
+		const { e, jar } = request(ctx, `/oauth/callback?state=${state}&code=${state}&iss=https://as.example.com`, { cookie });
 		await assert.rejects(mounted(ctx, e), (error) => error.status === 303 && error.location === returnTo);
 		assert.equal(e.cookies, jar.cookies);
 		// SvelteKit handles thrown redirects, packing its own jar exactly once.
 		const response = new Response(null, { status: 303, headers: { location: returnTo } });
 		add_cookies_to_headers(response.headers, jar.new_cookies.values());
-		assert.equal(response.headers.getSetCookie().length, 2);
-		// Kit 3's cookie serializer leaves colons unescaped; both encodings
-		// must carry the same signed DID cookie value.
+		assert.equal(response.headers.getSetCookie().length, 3);
 		assert.ok(response.headers.getSetCookie().some((header) =>
-			decodeURIComponent(header.split(';')[0]).startsWith('did=did:plc:')
+			header.startsWith(`atproto_oauth_${state}=`) && header.includes('Max-Age=0')
 		));
+		const sessionHeader = response.headers.getSetCookie().find((header) => header.startsWith('did='));
+		assert.ok(decodeURIComponent(sessionHeader.split(';')[0]).includes('"sessionId":'));
 	}
 });

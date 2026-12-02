@@ -12,7 +12,8 @@ import { createOAuthClient } from './oauth.js';
 import { getSignedCookie } from './cookie.js';
 import { clearAuthCookies, COOKIE_DID, COOKIE_SCOPE } from './cookies.js';
 import type { ResolvedConfig } from './config.js';
-import { migrateRequestedScope } from './authorization.js';
+import { migrateRequestedScope, type SessionWithHistory } from './authorization.js';
+import { readSessionCookie, sessionBoundConfig } from './session-cookie.js';
 import { clientRequestLock } from './lock.js';
 
 export interface SessionLocals {
@@ -31,19 +32,23 @@ export async function restoreSession(
 	event: RequestEvent,
 	config: ResolvedConfig
 ): Promise<SessionLocals> {
-	const did = (await getSignedCookie(event.cookies, COOKIE_DID, config.cookieSecret)) as Did | null;
-
-	if (!did) return EMPTY;
+	const identity = await readSessionCookie(event.cookies, config);
+	if (!identity) {
+		if (event.cookies.get(COOKIE_DID)) clearAuthCookies(event.cookies);
+		return EMPTY;
+	}
+	const { did } = identity;
+	const bound = sessionBoundConfig(config, identity);
 
 	try {
-		const oauth = createOAuthClient(config);
+		const oauth = createOAuthClient(bound);
 		const session = await oauth.restore(did);
 		const savedScope = await getSignedCookie(event.cookies, COOKIE_SCOPE, config.cookieSecret);
 		if (savedScope !== null) {
 			// Best effort only: bookkeeping failure must not invalidate an otherwise valid login.
 			try {
 				await clientRequestLock(config)(`oauth-session-${did}`, () =>
-					migrateRequestedScope(config.resolveSessions(), did, savedScope)
+					migrateRequestedScope(bound.resolveSessions(), did, savedScope)
 				);
 				event.cookies.delete(COOKIE_SCOPE, { path: '/' });
 			} catch {
@@ -65,18 +70,28 @@ export async function restoreSession(
 			e instanceof TokenRefreshError ||
 			e instanceof AuthMethodUnsatisfiableError;
 
+		let otherGeneration = false;
 		if (gone) {
 			// The SDK treats a failed store read as a missing session. Verify deletion
 			// before clearing identity cookies; an adapter outage is not revocation.
+			// Also keep the cookie when another valid generation is present so an
+			// eventually-consistent stale KV read after re-login does not wipe the new cookie.
 			try {
-				gone = (await config.resolveSessions().get(did)) === undefined;
+				const raw = (await config.resolveSessions().get(did)) as SessionWithHistory | undefined;
+				otherGeneration =
+					typeof raw?.svelteAtprotoSessionId === 'string' &&
+					raw.svelteAtprotoSessionId.length > 0 &&
+					raw.svelteAtprotoSessionId !== identity.sessionId;
+				gone = !otherGeneration && raw?.svelteAtprotoSessionId !== identity.sessionId;
 			} catch {
 				gone = false;
 			}
 		}
 		if (gone) clearAuthCookies(event.cookies);
 		// Error messages can carry upstream URLs or tokens; the class name alone is safe to log.
-		else console.warn(`atproto-oauth: session restoration temporarily failed (${errorName(e)})`);
+		else if (!otherGeneration) {
+			console.warn(`atproto-oauth: session restoration temporarily failed (${errorName(e)})`);
+		}
 
 		return EMPTY;
 	}

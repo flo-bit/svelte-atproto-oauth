@@ -2,20 +2,22 @@ import '@atcute/bluesky';
 import { Client, simpleFetchHandler } from '@atcute/client';
 import type { AppBskyActorDefs } from '@atcute/bluesky';
 import type { Did } from '@atcute/lexicons';
-import type { Store } from '@atcute/oauth-node-client';
-import { describeRepo, readThroughCache, type LoadMiniDocOptions } from '../helper/index.js';
+import {
+	describeRepo,
+	readThroughCache,
+	resolveCache,
+	type CacheOption,
+	type LoadMiniDocOptions
+} from '../helper/index.js';
 import { requiredEndpoint, networkFetch, networkCacheKey, type IdentityOptions } from '../network/index.js';
 
 export type BskyProfile = AppBskyActorDefs.ProfileViewDetailed;
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-type Cache = Store<string, any>;
-
 export interface LoadBskyProfileOptions extends LoadMiniDocOptions {
 	/** AppView URL. Default `https://public.api.bsky.app`. */
 	appview?: string;
-	/** Optional cache. Any `Store`. */
-	cache?: Cache;
+	/** Optional cache. Any `Store` or store factory (e.g. `cloudflareKV('PROFILE_CACHE')`). */
+	cache?: CacheOption;
 }
 
 /**
@@ -83,17 +85,21 @@ export async function loadBskyProfiles(
 	const result: Record<string, BskyProfile | undefined> = {};
 	if (dids.length === 0) return result;
 
-	const cache = options.cache;
+	let cache = resolveCache(options.cache);
 	const toFetch: Did[] = [];
 
 	if (cache) {
+		const activeCache = cache;
 		await Promise.all(
 			dids.map(async (did) => {
 				try {
-					const hit = (await cache.get(networkCacheKey(options, did, 'bsky-profile'))) as BskyProfile | undefined;
+					const hit = (await activeCache.get(networkCacheKey(options, did, 'bsky-profile'))) as BskyProfile | undefined;
 					if (hit !== undefined) result[did] = hit;
 					else toFetch.push(did);
-				} catch {
+				} catch (e) {
+					if (e instanceof Error && e.name === 'CloudflareKVBindingError') {
+						cache = undefined;
+					}
 					toFetch.push(did);
 				}
 			})

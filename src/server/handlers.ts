@@ -1,8 +1,9 @@
 import { json, redirect, isHttpError, type RequestEvent, type RequestHandler } from '@sveltejs/kit';
 import type { Did } from '@atcute/lexicons';
 import { createOAuthClient } from './oauth.js';
-import { getSignedCookie, setSignedCookie } from './cookie.js';
-import { COOKIE_DID, COOKIE_RETURN_TO, COOKIE_SCOPE, cookieOptions } from './cookies.js';
+import { COOKIE_SCOPE } from './cookies.js';
+import { boundSession, writeSessionCookie } from './session-cookie.js';
+import { flowCookieName, matchesFlowCookie } from './flow-cookie.js';
 import { authorizationState } from './authorization.js';
 import {
 	hasCapability,
@@ -84,21 +85,29 @@ export function createHandlers(config: ResolvedConfig) {
 			redirect(303, '/?error=auth_failed');
 		}
 		const flow = authorizationState(stored?.userState);
-		const legacyReturnTo = safeReturnTo(cookies.get(COOKIE_RETURN_TO));
-		const returnTo = flow ? (safeReturnTo(flow.returnTo) ?? '/') : (legacyReturnTo ?? '/');
-		if (!flow && cookies.get(COOKIE_RETURN_TO)) cookies.delete(COOKIE_RETURN_TO, { path: '/' });
+		// Reject foreign-browser and pre-upgrade flows before consuming state or exchanging a code.
+		// Do not let an unbound callback select a redirect or destroy another browser's flow.
+		if (
+			!id || !flow?.sessionId ||
+			!Number.isFinite(stored?.expiresAt) || stored.expiresAt <= Date.now() ||
+			!await matchesFlowCookie(cookies, id, flow.browserBindingHash, config.dev)
+		) {
+			redirect(303, '/?error=auth_failed');
+		}
+		cookies.delete(flowCookieName(id, config.dev)!, { path: '/' });
+		const returnTo = safeReturnTo(flow.returnTo) ?? '/';
 		let missingPermissions = false;
 		try {
-			if (flow?.upgrade) {
-				const did = await getSignedCookie(cookies, COOKIE_DID, config.cookieSecret);
-				if (!did || did !== flow.expectedDid) {
-					if (id) await config.resolveStates().delete(id);
+			if (flow.upgrade) {
+				const identity = await boundSession(cookies, config);
+				if (!identity || identity.did !== flow.expectedDid || identity.sessionId !== flow.sessionId) {
+					await config.resolveStates().delete(id);
 					throw new Error('identity_mismatch');
 				}
 			}
 			const oauth = createOAuthClient(config, flow);
 			const { session } = await oauth.callback(url.searchParams);
-			if (flow?.upgrade) {
+			if (flow.upgrade) {
 				const { scope } = await session.getTokenInfo(false);
 				missingPermissions = flow.requirements?.length
 					? !flow.requirements.every((capability) => hasCapability(scope, capability))
@@ -106,13 +115,7 @@ export function createHandlers(config: ResolvedConfig) {
 						hasScopes(flow.additionalScope, flow.additionalScope) &&
 						!hasScopes(scope, flow.additionalScope);
 			}
-			await setSignedCookie(
-				cookies,
-				COOKIE_DID,
-				session.did as Did,
-				config.cookieSecret,
-				cookieOptions(config.cookieMaxAge, config.dev)
-			);
+			await writeSessionCookie(cookies, config, session.did as Did, flow.sessionId);
 			// New sessions keep request history next to the tokens. No scope equality cookie is needed.
 			cookies.delete(COOKIE_SCOPE, { path: '/' });
 		} catch {

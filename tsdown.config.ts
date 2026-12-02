@@ -19,7 +19,7 @@ export default defineConfig({
 	deps: {
 		neverBundle: [
 			'$app/server',
-			'$app/environment',
+			'$app/env',
 			'$app/state',
 			'$app/navigation',
 			'@sveltejs/kit',
