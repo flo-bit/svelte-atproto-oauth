@@ -208,6 +208,11 @@ export function createApi(config: ResolvedConfig) {
 	 * the cookies. If the stored session could not be deleted, nothing is cleared and this throws
 	 * 503: the account would otherwise stay usable through `restoreSession(did)` while the person
 	 * believes they signed out. A failed revocation is logged and does not fail the logout.
+	 *
+	 * One case in between: the session was read under the lock and then the delete failed. The
+	 * grant is still revoked at the authorization server, so the stored tokens stop working
+	 * there, and the call still throws 503 with cookies and stored session left in place. The
+	 * next request finds the grant gone and clears both; trying the logout again also works.
 	 */
 	async function logout(): Promise<{ ok: true }> {
 		const event = getRequestEvent();
@@ -215,7 +220,8 @@ export function createApi(config: ResolvedConfig) {
 		const did = identity?.did;
 		if (identity && did) {
 			// Delete under the lock, then revoke from a private copy: a slow authorization server
-			// must not hold the lock, and a failed deletion or revocation must not prevent the other.
+			// must not hold the lock. Revocation is attempted whenever the session was read, also
+			// when deleting it then failed, and a failed revocation does not undo the deletion.
 			let stored: SessionWithHistory | undefined;
 			let deleted = true;
 			try {

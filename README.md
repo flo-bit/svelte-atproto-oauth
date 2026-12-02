@@ -138,7 +138,7 @@ atproto.api.restoreSession(did)   // → { did, session, client } | null, for an
 atproto.api.getGrantInfo(did)     // → issue/refresh times and lifetime estimates, or null
 ```
 
-`logout()` deletes the stored session first and revokes the grant at the authorization server afterwards. If the stored session could not be deleted (session store unreachable, lock busy) it throws a 503 and leaves the cookies in place, so the person is not told they signed out while `restoreSession(did)` would still work; the `/client` `logout()` helper rejects in that case instead of redirecting. A failed revocation is logged and does not fail the logout.
+`logout()` deletes the stored session first and revokes the grant at the authorization server afterwards. If the stored session could not be deleted (session store unreachable, lock busy) it throws a 503 and leaves the cookies in place, so the person is not told they signed out while `restoreSession(did)` would still work; A failed revocation is logged and does not fail the logout. If the session was read but deleting it then failed, the grant is still revoked at the authorization server and the call still fails. The `/client` `logout()` helper rejects instead of redirecting whenever the request failed or the response was not a success, including a network error; catch it and tell the person they may still be signed in.
 
 `returnTo` must be a local absolute path (for example `/compose?draft=1`); unsafe paths are rejected. It is stored per authorization flow, so tabs cannot overwrite each other's destinations. The hook delivers cookie changes on intercepted responses, including logout deletions.
 
@@ -299,6 +299,8 @@ Only explicit `insufficient_scope`/`InsufficientScope` errors on 401/403 respons
 Generation-bound sessions do not sign out just because configured scopes change. Legacy server scope-history cookies can still migrate for an otherwise valid generation-bound session. Existing browser sessions acquire a login generation when starting their first upgrade, without inventing requested-scope history. Browser callbacks must return to the initiating tab with its pending authorization intact; callbacks without that state and old unbound upgrade flows fail closed and must be restarted. If an incremental request raises `PermissionHistoryUnavailableError`, provide `previousScope` with the known original request, or explicitly log in with the full desired scope; expanded sets cannot safely reconstruct legacy history.
 
 Removing a declaration does not revoke existing access. An upgrade retaining a no-longer-declared token fails validation rather than silently dropping it. Loopback client IDs embed scopes, so changing declarations during development can still invalidate old refresh tokens.
+
+**Logout can fail, with every store:** `atproto.api.logout()` throws a 503 when the stored session could not be deleted, and the `/client` `logout()` helper rejects (and does not redirect) when the request failed or the response was not a success. Earlier versions cleared the cookies and redirected regardless. Handle the rejection, for example `logout().catch(() => (message = 'Could not sign out. Try again.'))`; a bare `onclick={logout}` leaves an unhandled rejection.
 
 After upgrading from 0.3.x, remove hooks that manually append `oauth_return_to` and keep passing `returnTo`. Existing scaffolded apps also need the hardened login-page return-path validator; updating the addon does not rewrite generated files.
 
