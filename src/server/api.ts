@@ -144,12 +144,22 @@ export function createApi(config: ResolvedConfig) {
 	async function getPermissions(options: { refresh?: boolean } = {}): Promise<PermissionSnapshot> {
 		const { did, session } = getSession();
 		if (!did || !session) return { did: null, requestedScope: null, grantedScope: [] };
-		const identity = await boundSession(getRequestEvent().cookies, config);
-		if (!identity || identity.did !== did) return { did: null, requestedScope: null, grantedScope: [] };
-		const token = await session.getTokenInfo(options.refresh ? true : 'auto');
-		const stored = (await config.resolveSessions().get(did)) as SessionWithHistory | undefined;
-		if (stored?.svelteAtprotoSessionId !== identity.sessionId)
-			return { did: null, requestedScope: null, grantedScope: [] };
+		const none = { did: null, requestedScope: null, grantedScope: [] };
+		const identity = await readSessionCookie(getRequestEvent().cookies, config);
+		if (!identity || identity.did !== did) return none;
+		// One store read after the token lookup answers both questions: is this still the
+		// cookie's login, and what was requested.
+		const read = async () =>
+			(await config.resolveSessions().get(did)) as SessionWithHistory | undefined;
+		let token;
+		try {
+			token = await session.getTokenInfo(options.refresh ? true : 'auto');
+		} catch (e) {
+			if ((await read())?.svelteAtprotoSessionId !== identity.sessionId) return none;
+			throw e;
+		}
+		const stored = await read();
+		if (stored?.svelteAtprotoSessionId !== identity.sessionId) return none;
 		return {
 			did,
 			requestedScope: requestedScope(stored),
@@ -284,7 +294,8 @@ export function createApi(config: ResolvedConfig) {
 	/**
 	 * When an account's stored grant was issued and last refreshed, and an estimate of how long
 	 * it stays usable. Reads storage only: no refresh, no network. `null` when nothing is stored.
-	 * Like `restoreSession`, it is not limited to the signed-in account.
+	 * Like `restoreSession`, it does no authorization and is not limited to the signed-in
+	 * account: never expose it, or its result, to someone who may not know about that account.
 	 */
 	async function getGrantInfo(did: Did): Promise<GrantInfo | null> {
 		if (!isDid(did)) throw new TypeError('Expected a DID');

@@ -142,7 +142,7 @@ export function coordinate(
 		// Token requests are small form posts. Never buffer anything else (uploads, XRPC calls).
 		if (
 			method.toUpperCase() !== 'POST' ||
-			!headers.get('content-type')?.startsWith('application/x-www-form-urlencoded')
+			!headers.get('content-type')?.toLowerCase().startsWith('application/x-www-form-urlencoded')
 		)
 			return transport(input, init);
 		const request = new Request(input, init);
@@ -153,9 +153,14 @@ export function coordinate(
 			(candidate) => candidate.session?.tokenSet.refresh_token === token
 		);
 		if (!lease?.exclusive) throw new RefreshNeedsLock();
-		const remaining = lease.deadline - Date.now();
+		const remaining = Math.floor(lease.deadline - Date.now());
 		if (remaining <= 0) throw new SessionLockError('lease_expiring');
-		return transport(new Request(request, { signal: AbortSignal.timeout(remaining) }));
+		// Keep the caller's own signal: the deadline is added to it, not put in its place.
+		return transport(
+			new Request(request, {
+				signal: AbortSignal.any([request.signal, AbortSignal.timeout(remaining)])
+			})
+		);
 	};
 
 	return { store, guard, lock, fetch };

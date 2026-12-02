@@ -57,12 +57,13 @@ export interface GrantInfo {
 		/**
 		 * Until when the grant probably works if nothing refreshes it from now on: the earlier of
 		 * the two above, or the access token's expiry when there is no refresh token. `null` when
-		 * the times needed are unknown; sign in again or force a refresh to learn them.
+		 * the times needed are unknown, as for a session stored before they were recorded: the
+		 * issue time is only learned at the next sign-in (a refresh records `refreshedAt` only).
 		 */
 		usableUntil: Date | null;
 		/**
-		 * The same, if the grant is refreshed whenever needed up to `at`: the session limit, as long
-		 * as no gap between refreshes exceeds the refresh limit.
+		 * The same, if the grant is refreshed whenever needed: the session limit, as long as no
+		 * gap between refreshes exceeds the refresh limit.
 		 */
 		usableUntilIfRefreshed: Date | null;
 	};
@@ -81,7 +82,7 @@ export function grantInfo(
 	const override = configured?.({ issuer: tokenSet.iss, confidential });
 	const reference = referenceGrantLifetimes(confidential);
 	const valid = (value: number | undefined): value is number =>
-		typeof value === 'number' && value > 0;
+		typeof value === 'number' && Number.isFinite(value) && value > 0;
 	const assumed = {
 		session: valid(override?.session) ? override.session : reference.session,
 		refresh: valid(override?.refresh) ? override.refresh : reference.refresh,
