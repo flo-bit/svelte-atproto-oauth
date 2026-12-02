@@ -1,5 +1,8 @@
-// Scripted authorization server with the reference PDS's refresh rules: single-use refresh
-// tokens, rotation on every refresh, and a replayed token deletes the grant.
+// The authorization server and PDS as one Worker, with the reference PDS's token rules
+// (tests/support/pds-model.mjs). State lives in this isolate.
+import { pdsModel } from '../support/pds-model.mjs';
+
+const DID = 'did:plc:aaaaaaaaaaaaaaaaaaaaaaaa';
 const metadata = {
 	issuer: 'https://as.example.com',
 	authorization_endpoint: 'https://as.example.com/authorize',
@@ -16,40 +19,35 @@ const metadata = {
 	authorization_response_iss_parameter_supported: true,
 	client_id_metadata_document_supported: true
 };
-let grant = null;
-let n = 0;
-const stats = { tokenRequests: 0, refreshes: 0, replays: 0 };
-const issue = () => {
-	if (grant.refresh) grant.used.push(grant.refresh);
-	grant.refresh = `TEST-ONLY-refresh-${++n}`;
-	grant.access = `TEST-ONLY-access-${n}`;
-	return { sub: 'did:plc:aaaaaaaaaaaaaaaaaaaaaaaa', scope: 'atproto', token_type: 'DPoP', expires_in: 3600, access_token: grant.access, refresh_token: grant.refresh };
-};
+let model = pdsModel();
+
 export default {
 	async fetch(request, env) {
-		const path = new URL(request.url).pathname;
-		if (path === '/.well-known/oauth-protected-resource')
+		const { hostname, pathname } = new URL(request.url);
+		if (pathname === '/.well-known/oauth-protected-resource')
 			return Response.json({ resource: 'https://pds.example.com', authorization_servers: [metadata.issuer], bearer_methods_supported: ['header'] });
-		if (path === '/.well-known/oauth-authorization-server') return Response.json(metadata);
-		if (path === '/test/grant') {
-			grant = { used: [] };
-			Object.assign(stats, { tokenRequests: 0, refreshes: 0, replays: 0 });
-			return Response.json(issue());
+		if (pathname === '/.well-known/oauth-authorization-server') return Response.json(metadata);
+		if (pathname === '/test/grant') {
+			// A new grant bound to the given public key; counters start over.
+			model = pdsModel();
+			const grant = model.create({ did: DID, jwk: await request.json() });
+			return Response.json({ access_token: grant.access, refresh_token: grant.refresh });
 		}
-		if (path === '/test/stats') return Response.json({ ...stats, alive: !!grant, current: grant?.refresh });
-		if (path === '/token') {
-			const token = new URLSearchParams(await request.text()).get('refresh_token');
-			stats.tokenRequests++;
-			await new Promise((r) => setTimeout(r, Number(env.DELAY_MS ?? 0)));
-			if (grant?.used.includes(token)) {
-				grant = null;
-				stats.replays++;
-				return Response.json({ error: 'invalid_grant', error_description: 'Refresh token replayed' }, { status: 400 });
-			}
-			if (grant?.refresh !== token) return Response.json({ error: 'invalid_grant' }, { status: 400 });
-			stats.refreshes++;
-			return Response.json(issue());
+		if (pathname === '/test/stats') {
+			const { stats } = model;
+			return Response.json({
+				...stats, tokenRequests: stats.tokenRequests.length, revokeRequests: stats.revokeRequests.length,
+				alive: model.alive(DID), current: model.current(DID)?.refresh
+			});
 		}
-		return new Response(null, { status: path === '/revoke' ? 200 : 404 });
+		if (hostname === 'pds.example.com' && pathname.startsWith('/xrpc/')) return model.resource(request);
+		if (pathname === '/token' || pathname === '/revoke') {
+			const body = new URLSearchParams(await request.text());
+			if (pathname === '/revoke') return model.revoke(request, body);
+			return model.token(request, body, {
+				wait: () => new Promise((resolve) => setTimeout(resolve, Number(env.DELAY_MS ?? 0)))
+			});
+		}
+		return new Response(null, { status: 404 });
 	}
 };

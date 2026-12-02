@@ -73,27 +73,6 @@ async function setup() {
 	}
 }
 
-const SESSION_STORE_EXPORT =
-	"export { OAuthSessionStore } from '@svelte-atproto/oauth/cloudflare';";
-
-/**
- * `@sveltejs/adapter-cloudflare` does not export custom classes from the Worker it builds, and a
- * Durable Object class must be exported from the Worker entry. Append the export after the build.
- */
-async function cloudflareEntry(file = '.svelte-kit/cloudflare/_worker.js') {
-	const target = resolve(process.cwd(), file);
-	if (!existsSync(target)) {
-		throw new Error(`${file} not found. Run this after \`vite build\`, with the path of the built Worker entry (wrangler's "main").`);
-	}
-	const source = await readFile(target, 'utf8');
-	if (source.includes(SESSION_STORE_EXPORT)) {
-		console.log(`· ${file} already exports OAuthSessionStore`);
-		return;
-	}
-	await writeFile(target, `${source.replace(/\s*$/, '')}\n\n${SESSION_STORE_EXPORT}\n`);
-	console.log(`✓ ${file} exports OAuthSessionStore`);
-}
-
 function usage() {
 	console.error(`Usage: atproto-oauth <command>
 
@@ -102,9 +81,6 @@ Commands:
            (creates .env from .env.example if missing; only fills empty values)
   keygen   Print a fresh CLIENT_ASSERTION_KEY (JWK JSON) to stdout
   secret   Print a fresh 32-byte base64url secret to stdout
-  cloudflare-entry [file]
-           Export the OAuthSessionStore Durable Object from a built Worker entry
-           (default .svelte-kit/cloudflare/_worker.js). Run after \`vite build\`.
 
 Pipe \`keygen\` / \`secret\` into your secrets manager:
   atproto-oauth secret | wrangler secret put COOKIE_SECRET
@@ -124,9 +100,6 @@ const cmd = process.argv[2];
 				break;
 			case 'secret':
 				process.stdout.write(await generateSecret());
-				break;
-			case 'cloudflare-entry':
-				await cloudflareEntry(process.argv[3]);
 				break;
 			case undefined:
 			case 'help':

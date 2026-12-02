@@ -1,11 +1,10 @@
 import './support/register.mjs';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { nodeRuntime, memoryStore, durableStore, DID } from './support/runtime.mjs';
+import { nodeRuntime, memoryStore, d1Store, DID } from './support/runtime.mjs';
 import { pdsRules, isolateLock, eventualKV } from './support/pds-rules.mjs';
 
 const { createAtprotoAuth } = await import('../src/server/index.ts');
-const { durableSessions } = await import('../src/server/stores/durable.ts');
 const secret = 'TEST-ONLY-cookie-secret';
 
 /** Two instances of the library as two isolates would run it: own lock, own SDK clients. */
@@ -56,9 +55,9 @@ test('KV, two locations, a minute apart: a stale read replays the token and the 
 	assert.equal(await a.api.restoreSession(DID), null, 'the host is signed out too');
 });
 
-test('Durable Object store, two isolates, same moment: one refresh, both get the new token', async () => {
-	const first = await durableStore();
-	const second = durableSessions(() => first.namespace);
+test('D1 store, two isolates, same moment: one refresh, both get the new token', async () => {
+	const first = await d1Store();
+	const second = await d1Store(undefined, first.db);
 	const { pds, a, b } = await twoInstances(first, second, { delay: 20 });
 	first.data.get(DID).tokenSet.expires_at = 0;
 	const results = await Promise.all([
@@ -72,9 +71,9 @@ test('Durable Object store, two isolates, same moment: one refresh, both get the
 	assert.equal(first.data.get(DID).tokenSet.refresh_token, pds.current().refresh);
 });
 
-test('Durable Object store, one after the other: the second instance reads the refreshed token', async () => {
-	const first = await durableStore();
-	const second = durableSessions(() => first.namespace);
+test('D1 store, one after the other: the second instance reads the refreshed token', async () => {
+	const first = await d1Store();
+	const second = await d1Store(undefined, first.db);
 	const { pds, a, b } = await twoInstances(first, second);
 	first.data.get(DID).tokenSet.expires_at = 0;
 	assert.equal(await usable(await a.api.restoreSession(DID)), true);

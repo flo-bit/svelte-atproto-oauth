@@ -40,10 +40,6 @@
 			"types": "./dist/server/stores/upstash.d.mts",
 			"default": "./dist/server/stores/upstash.mjs"
 		},
-		"./cloudflare": {
-			"types": "./dist/cloudflare/index.d.mts",
-			"default": "./dist/cloudflare/index.mjs"
-		},
 		"./client": {
 			"types": "./dist/client/index.d.mts",
 			"default": "./dist/client/index.mjs"
@@ -73,7 +69,7 @@
 		"build": "tsdown",
 		"dev": "tsdown --watch",
 		"check": "tsc --noEmit",
-		"test": "pnpm check && pnpm build && node --test --test-timeout=60000 tests/*.mjs && ATPROTO_TEST_SESSIONS=durable node --test --test-timeout=60000 tests/server-auth.mjs tests/server-security.mjs",
+		"test": "pnpm check && pnpm build && node --test --test-timeout=60000 tests/*.mjs && ATPROTO_TEST_SESSIONS=d1 node --test --test-timeout=60000 tests/server-auth.mjs tests/server-security.mjs",
 		"test:permissions": "pnpm check && pnpm build && node --test --test-timeout=60000 tests/permissions.mjs tests/permission-failure.mjs tests/server-auth.mjs tests/browser-auth.mjs tests/browser-lifecycle.mjs tests/browser-sdk-contract.mjs tests/client-auth.mjs",
 		"dev:permissions": "pnpm build && pnpm --dir examples/progressive-permissions install --force && pnpm --dir examples/progressive-permissions dev",
 		"changeset": "changeset",

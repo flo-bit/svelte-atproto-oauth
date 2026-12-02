@@ -2,7 +2,7 @@ import './support/register.mjs';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
-	nodeRuntime, sessionStore, durableMode,
+	nodeRuntime, sessionStore, d1Mode,
 	memoryStore,
 	DID,
 	OTHER_DID,
@@ -20,8 +20,9 @@ const { authorizationSessions } = await import('../src/server/authorization.ts')
 const { readSessionCookie } = await import('../src/server/session-cookie.ts');
 const secret = 'TEST-ONLY-cookie-secret';
 // These steer the run by replacing store.get/set, which a store with its own lock never calls
-// (the test would wait forever). tests/durable-sessions.mjs covers the same cases for that store.
-const storeHooksSkipped = durableMode && 'replaces store methods';
+// (the test would wait forever, or pass without testing anything). tests/d1-sessions.mjs has
+// the same cases for that store, driven by failing or delaying its queries instead.
+const storeHooksSkipped = d1Mode && 'replaces store methods; see tests/d1-sessions.mjs';
 async function setup(scope = ['atproto', POST, INCLUDE, BLOB]) {
 	const t = nodeRuntime();
 	const sessions = await sessionStore(),
@@ -391,7 +392,7 @@ test('SDK swallowing a transient store read does not clear the valid identity co
 	assert.equal((await readSessionCookie(ctx.t.event.cookies, resolveConfig(ctx.config))).did, DID);
 	assert.equal((await restore(ctx)).did, DID);
 });
-test('history read failure during refresh keeps the refreshed tokens instead of revoking them', async () => {
+test('history read failure during refresh keeps the refreshed tokens instead of revoking them', { skip: storeHooksSkipped }, async () => {
 	const ctx = await setup();
 	await login(ctx);
 	ctx.sessions.data.get(DID).tokenSet.expires_at = 0;

@@ -109,7 +109,7 @@ export interface AtprotoAuthConfig extends IdentityOptions {
 
 	/** Coordinates refreshes, authorization commits, and logout. Default is process-local.
 	 * Multi-instance deployments need a distributed lock AND a strongly consistent session store.
-	 * A session store with its own lock (`cloudflareSessions`) does not use this for sessions.
+	 * A session store with its own lock (`cloudflareD1Sessions`) does not use this for sessions.
 	 */
 	requestLock?: RequestLock;
 

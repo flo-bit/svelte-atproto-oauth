@@ -112,8 +112,7 @@ Per request, `event.locals.{ did, session, client }` is populated for any signed
 |---|---|
 | `/server` | `createAtprotoAuth`, types — server (confidential / loopback) flow |
 | `/server/stores/memory` | `memory()` |
-| `/server/stores/cloudflare` | `cloudflareKV(bindingName \| namespace, opts?)`, `cloudflareSessions(bindingName \| namespace, opts?)` |
-| `/cloudflare` | `OAuthSessionStore` Durable Object class, to export from the Worker entry |
+| `/server/stores/cloudflare` | `cloudflareKV(bindingName \| namespace, opts?)`, `cloudflareD1Sessions(bindingName \| database, opts?)`, `d1SessionSchema()`, `pruneD1Sessions(database)` |
 | `/server/stores/upstash` | `upstashRedis({ url, token })` |
 | `/client` | `login(handle, options?)`, `signup(options?)`, `requestPermissions(scope, options?)`, `logout()` — helpers for the **server** flow |
 | `/browser` | `createAtprotoBrowserAuth` — full **browser-only** flow for static-site deploys (GH Pages, etc.) |
@@ -161,7 +160,7 @@ Signed session cookies include a login-generation identifier and a server-checke
 | `sessions` | in-memory | Any `Store<Did, StoredSession>` |
 | `states` | in-memory (10m TTL) | Any `Store<string, StoredState>` |
 | `redirectPath` / `metadataPath` / `jwksPath` / `loginPath` / `logoutPath` / `permissionsPath` | `/oauth/...` | Override path defaults |
-| `requestLock` | Process-local lock | Multi-worker deployments need a distributed lock **and strongly consistent session storage**; on Cloudflare use `cloudflareSessions` instead |
+| `requestLock` | Process-local lock | Multi-worker deployments need a distributed lock **and strongly consistent session storage**; on Cloudflare use `cloudflareD1Sessions` instead |
 | `grantLifetimes` | Reference PDS limits | Limits assumed by `getGrantInfo` for an authorization server |
 | `plc` / `doh` | Public PLC / Cloudflare DoH | Override identity endpoints |
 | `actorResolver` / `handleResolver` / `didDocumentResolver` | Local resolution | Inject atcute-compatible resolvers; actor override failures do not retry the defaults |
@@ -487,59 +486,92 @@ import { upstashRedis } from '@svelte-atproto/oauth/server/stores/upstash';
 
 Or implement your own — anything matching atcute's `Store<K, V>` interface works. Session adapters must preserve the extra `svelteAtproto` request-history, `svelteAtprotoGrant` times and `svelteAtprotoSessionId` login-generation fields; `/server` exports `SessionWithHistory` and `AuthorizationHistory` types.
 
-For multiple workers, sessions need strongly consistent storage and a lock that all workers share. On Cloudflare use `cloudflareSessions` (next section). Elsewhere, configure `requestLock(name, operation)` with a distributed lock and use a strongly consistent store. Cloudflare KV is eventually consistent: a lock around it does not help, because the next worker can still read the old tokens. State storage must support timely, single-use callback consumption; KV is fine for that.
+For multiple workers, sessions need strongly consistent storage and a lock that all workers share. On Cloudflare use `cloudflareD1Sessions` (next section). Elsewhere, configure `requestLock(name, operation)` with a distributed lock and use a strongly consistent store. Cloudflare KV is eventually consistent: a lock around it does not help, because the next worker can still read the old tokens. State storage must support timely, single-use callback consumption; KV is fine for that.
 
-### Cloudflare: sessions on a Durable Object
+### Cloudflare: sessions in D1
 
-`cloudflareSessions` keeps each account's session in its own Durable Object, together with the lock that guards token refresh. Reads are strongly consistent, only one worker refreshes at a time, and a worker that lost the lock cannot write. Use it when more than one isolate can touch the same account's session, in particular when your server acts for an account from someone else's request (`restoreSession` below).
+`cloudflareD1Sessions` keeps sessions in a D1 table, one row per account, together with the lock that guards token refresh. Every query runs on the database's primary, so reads are strongly consistent; only one worker refreshes at a time, and a worker that lost the lock cannot write. Use it when more than one isolate can touch the same account's session, in particular when your server acts for an account from someone else's request (`restoreSession` below).
 
 Why KV is not enough: refresh tokens are single-use, and the reference PDS deletes the whole grant when a used one is presented again. With KV, a worker in another location can read the previous tokens for a minute or more after a refresh, and the per-process lock does not see other isolates. Either way the old refresh token gets sent twice and the person is signed out.
 
-```ts
-// src/lib/atproto/index.ts
-import { cloudflareKV, cloudflareSessions } from '@svelte-atproto/oauth/server/stores/cloudflare';
+**Use a D1 database that holds nothing else.** The rows contain refresh tokens and DPoP private keys. In a database shared with app data, restoring that database with Time Travel to undo an app mistake would also put back refresh tokens that have been used since, and every affected person would lose their grant at the next refresh; and every export or dump of the database would contain everyone's tokens. A database of its own is restored and exported only on purpose.
 
-export const atproto = createAtprotoAuth({
-  // ...
-  sessions: cloudflareSessions('OAUTH_SESSION_STORE'),
-  states: cloudflareKV('OAUTH_STATES', { ttl: 600 }) // callback state stays in KV
-});
+```sh
+wrangler d1 create my-app-oauth
 ```
 
 ```jsonc
 // wrangler.jsonc
 {
-  "durable_objects": {
-    "bindings": [{ "name": "OAUTH_SESSION_STORE", "class_name": "OAuthSessionStore" }]
-  },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["OAuthSessionStore"] }]
+  "d1_databases": [
+    { "binding": "OAUTH_DB", "database_name": "my-app-oauth", "database_id": "<id>", "migrations_dir": "migrations/oauth" }
+  ]
 }
 ```
 
-Use the next free tag if the project already has migrations. The class must be exported from the Worker entry, which `@sveltejs/adapter-cloudflare` does not do for you. Add the export after the build:
-
-```jsonc
-// package.json
-"build": "vite build && atproto-oauth cloudflare-entry"
+```sql
+-- migrations/oauth/0001_oauth_sessions.sql: the output of d1SessionSchema()
+CREATE TABLE IF NOT EXISTS oauth_sessions (
+	did TEXT PRIMARY KEY,
+	session_json TEXT,
+	lease_id TEXT,
+	lease_expires_at INTEGER,
+	committed_leases TEXT NOT NULL DEFAULT '[]',
+	issued_at INTEGER,
+	refreshed_at INTEGER,
+	access_token_expires_at INTEGER,
+	confidential INTEGER,
+	issuer TEXT,
+	written_at INTEGER
+) WITHOUT ROWID;
 ```
 
-`atproto-oauth cloudflare-entry [file]` appends `export { OAuthSessionStore } from '@svelte-atproto/oauth/cloudflare';` to the built entry (default `.svelte-kit/cloudflare/_worker.js`; pass the path of wrangler's `main` if yours differs). If you already wrap the entry yourself, add that line to your wrapper instead. Wrangler bundles the import when it deploys.
+```sh
+wrangler d1 migrations apply my-app-oauth --remote
+```
 
-Options: `namespace` (a prefix for object names, when one binding serves several OAuth clients or networks), `leaseMs` (how long a refresh may hold the lock, default 30 s), `waitMs` (how long a request waits for the lock, default 10 s), `local` (see below). Pass a `DurableObjectNamespace` instead of a name if you prefer. Do not set `requestLock`; it is not used for sessions with this store.
+```ts
+// src/lib/atproto/index.ts
+import { cloudflareKV, cloudflareD1Sessions } from '@svelte-atproto/oauth/server/stores/cloudflare';
+
+export const atproto = createAtprotoAuth({
+  // ...
+  sessions: cloudflareD1Sessions('OAUTH_DB'),
+  states: cloudflareKV('OAUTH_STATES', { ttl: 600 }) // callback state stays in KV
+});
+```
+
+Nothing else is needed: no extra build step and no change to the Worker entry. Delete sessions nobody used for 400 days from a scheduled handler, for example once a day:
+
+```ts
+import { pruneD1Sessions } from '@svelte-atproto/oauth/server/stores/cloudflare';
+
+export default {
+  async scheduled(_controller, env) {
+    await pruneD1Sessions(env.OAUTH_DB); // resolves to the number of rows deleted
+  }
+};
+```
+
+Options: `table` (default `oauth_sessions`; pass the same name to `d1SessionSchema(table)` and `pruneD1Sessions(db, { table })` when one database serves several OAuth clients or networks), `leaseMs` (how long a refresh may hold the lock, default 30 s), `waitMs` (how long a request waits for the lock, default 10 s). Pass the `D1Database` binding instead of a name if you prefer; outside a SvelteKit request (a `scheduled` handler) a name is resolved from `cloudflare:workers`, which exists on SvelteKit 3 / adapter-cloudflare 8, so pass the binding there on SvelteKit 2. Do not set `requestLock`; it is not used for sessions with this store.
 
 **Behaviour to know about**
 
-- A request that cannot get the lock within `waitMs` is treated like any temporary failure: the cookie is kept and that one request is served signed out. `restoreSession` throws `SessionLockError` in that case.
+- Pass the binding itself, never `env.OAUTH_DB.withSession()`. A session object may read from a replica that is behind; the store refuses one with a `TypeError`. Enabling read replication on the database is harmless but brings nothing: this store always asks the primary.
+- A D1 database has one primary, in one region. Every signed-in request makes one query to it (three when it also calls `getPermissions`/`can`), so a person far from that region pays a round trip across the world on each request, on the order of 100 to 200 ms; nobody has measured this for this library yet. Create the database with a location hint near most of your users.
+- A request that cannot get the lock within `waitMs` is treated like any temporary failure: the cookie is kept and that one request is served signed out. `restoreSession` throws `SessionLockError` in that case. Waiting means asking the database again after a growing pause; a refresh normally takes well under a second.
 - If a worker dies between receiving a refreshed token and storing it, that token is lost and the grant ends at the next refresh; the person signs in again. No lock can undo a refresh the authorization server has already performed. A stale token is never written.
-- `vite dev` and `vite preview` do not run in workerd, and Wrangler's local bindings cannot run a Durable Object defined in your own Worker. There the same store logic runs inside the dev server and sessions are kept in memory, so a restart signs you out. Pass `local: cloudflareKV('SOME_DEV_KV')` to keep them. `wrangler dev` on the built app uses the real Durable Object.
-- Sessions that were not refreshed for 400 days are deleted. The store cannot be listed or cleared as a whole; delete the class with a wrangler migration to drop everything.
-- Cost: one Durable Object request per signed-in request instead of one KV read, up to three more per permission check, and two storage writes per hourly refresh. The object lives near where the person first signed in; requests from far away pay one round trip to it.
+- A missing binding outside development rejects with `CloudflareD1BindingError`, and a missing table with `D1SessionSchemaError`; nothing falls back to memory. In `vite dev` and `vite preview` the binding is the real local D1 of Wrangler's platform proxy, sessions survive a restart, and the table is created on first use. Only when the binding is missing in dev are sessions kept in memory, with a warning.
+- The columns besides `session_json` are there for your own bulk questions, in milliseconds since the epoch: `issued_at`, `refreshed_at`, `access_token_expires_at`, `confidential` (1 or 0), `issuer`, `written_at`. For example, which accounts hold a grant that should outlast a date: `SELECT did FROM oauth_sessions WHERE session_json IS NOT NULL AND confidential = 1 AND issued_at + 63115200000 > ?` (see "How long will a grant last?" for what that number assumes). Add your own index if you query often; each index costs one more row written per refresh. Never select `session_json` in a shell or a log. Do not write to the table yourself.
+- `DELETE FROM oauth_sessions` signs everyone out here; it does not revoke the grants at the authorization servers.
+- Cost: one row read per signed-in request and two rows written per hourly refresh, with no per-request charge. On the free plan the first limit reached is 100,000 rows written per day, around 25,000 accounts that are each active two hours a day.
 
 **Switching an existing app from KV**
 
-1. Add the binding, the migration and the entry export, and change `sessions` as above. Keep `states` on KV.
-2. Remove a custom `requestLock`, and replace any second OAuth client or direct KV read of sessions with `atproto.api.restoreSession(did)` / `getGrantInfo(did)`.
-3. Deploy. **Everyone is signed out once** and signs in again: the new store starts empty, and tokens are not copied over. The old grants stay in KV and at the authorization server until they expire; you can delete the old session keys once nothing else uses that namespace.
+1. Create the database, add the binding, apply the migration, and change `sessions` as above. Keep `states` on KV.
+2. Add `pruneD1Sessions` to a scheduled handler.
+3. Remove a custom `requestLock`, and replace any second OAuth client or direct KV read of sessions with `atproto.api.restoreSession(did)` / `getGrantInfo(did)`.
+4. Deploy. **Everyone is signed out once** and signs in again: the new table starts empty, and tokens are not copied over. The old grants stay in KV and at the authorization server until they expire; you can delete the old session keys once nothing else uses that namespace.
 
 The `@svelte-atproto/sv` add-on does not set this up yet; follow the steps above after scaffolding with `storage:cloudflare`.
 
@@ -550,7 +582,9 @@ const host = await atproto.api.restoreSession(hostDid); // { did, session, clien
 if (host) await host.client.post('com.atproto.repo.createRecord', { input });
 ```
 
-`restoreSession(did, { refresh? })` restores the stored session of any account, whoever is making the request: a cron job, a bot, a guest redeeming an invite link. It is not tied to a cookie and performs **no authorization**: decide first whether this request may act as that account, keep the result on the server, and treat the DID as a secret-bearing capability in your own code. It resolves `null` when there is no usable grant (never signed in, signed out, revoked, expired) and throws when that could not be determined (network or storage failure, busy lock); retry those. It is safe next to that account's own requests to the extent the session store is; on Cloudflare that means `cloudflareSessions`.
+`restoreSession(did, { refresh? })` restores the stored session of any account, whoever is making the request: a cron job, a bot, a guest redeeming an invite link. It is not tied to a cookie and performs **no authorization**: decide first whether this request may act as that account, keep the result on the server, and treat the DID as a secret-bearing capability in your own code. It resolves `null` when there is no usable grant (never signed in, signed out, revoked, expired) and throws when that could not be determined (network or storage failure, busy lock); retry those. It is safe next to that account's own requests to the extent the session store is; on Cloudflare that means `cloudflareD1Sessions`.
+
+Never call it with a DID taken from a guest's request without your own check (a valid invite, a job you scheduled), and never return the session, the client or tokens to a browser. Restore per request rather than keeping the result: a session object belongs to the grant it was restored from, and after that account signs in again or upgrades its permissions the old object's requests fail instead of touching the new grant.
 
 ### How long will a grant last?
 
@@ -561,11 +595,11 @@ if (grant?.estimate.usableUntilIfRefreshed && grant.estimate.usableUntilIfRefres
 }
 ```
 
-`getGrantInfo(did)` reads storage only (no refresh, no network) and returns `null` when nothing is stored. What it reports falls in three groups:
+`getGrantInfo(did)` reads storage only (no refresh, no network) and returns `null` when nothing is stored. Like `restoreSession` it performs **no authorization** and works for any account: it tells whoever sees its result that the account signed in here, with which scopes and when, so do not expose it to guests either. The result is a plain object with `Date` values. What it reports falls in three groups:
 
 | | Fields | Source |
 |---|---|---|
-| Known | `issuedAt`, `refreshedAt` | Recorded by your server when it received and last refreshed the tokens. `null` for sessions stored before this version. |
+| Known | `issuedAt`, `refreshedAt` | Recorded by your server when it received and last refreshed the tokens. `null` for sessions stored before this version: a refresh then records `refreshedAt`, but `issuedAt` and the estimates built on it stay `null` until the next sign-in. |
 | Known | `accessTokenExpiresAt`, `scope`, `issuer`, `confidential`, `refreshable` | From the last token response and the stored session. The access token's expiry (about an hour) is not the grant's lifetime. |
 | Assumed | `assumed.session`, `assumed.refresh` | Authorization servers do not publish these. The defaults are the reference PDS's constants: a grant ends 2 years after it was issued and a refresh token expires after 3 months without use for confidential clients; 2 weeks for both for public clients, which includes the loopback client used in development. |
 | Estimated | `estimate.sessionEndsAt`, `refreshableUntil`, `usableUntil`, `usableUntilIfRefreshed` | Known times plus assumed limits. `usableUntil` assumes nothing refreshes the grant from now on; `usableUntilIfRefreshed` assumes it is used at least once per refresh limit. |
@@ -582,7 +616,6 @@ Treat the estimates as "probably", never as a guarantee: the person can revoke a
 atproto-oauth setup    # idempotent — generates COOKIE_SECRET + CLIENT_ASSERTION_KEY into .env
 atproto-oauth secret   # print a fresh COOKIE_SECRET to stdout
 atproto-oauth keygen   # print a fresh CLIENT_ASSERTION_KEY (JWK) to stdout
-atproto-oauth cloudflare-entry [file]  # export the OAuthSessionStore Durable Object from a built Worker entry
 ```
 
 For production secrets, pipe into your secrets manager:
@@ -599,7 +632,7 @@ Pass them the atcute `Client` from a server or browser session created here.
 
 ## Development
 
-Use Node 24 LTS and pnpm. `pnpm test` runs type checks, builds, and regression tests, including one suite in real workerd (through Miniflare) and a second pass of the server suites against the Durable Object store. CI runs the suite with both SvelteKit 2 and 3; the add-on's integration suite also checks, builds, and serves generated applications on both majors. For manual server/browser testing, see the [progressive-permissions example](examples/progressive-permissions/README.md).
+Use Node 24 LTS and pnpm. `pnpm test` runs type checks, builds, and regression tests, including one suite in real workerd (through Miniflare, two isolates on one local D1 database) and a second pass of the server suites against the D1 session store. CI runs the suite with both SvelteKit 2 and 3; the add-on's integration suite also checks, builds, and serves generated applications on both majors. For manual server/browser testing, see the [progressive-permissions example](examples/progressive-permissions/README.md).
 
 ## Status
 

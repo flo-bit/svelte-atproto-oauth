@@ -1,7 +1,7 @@
 import './support/register.mjs';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { nodeRuntime, sessionStore, durableMode, memoryStore, event, DID, OTHER_DID, POST } from './support/runtime.mjs';
+import { nodeRuntime, sessionStore, d1Mode, memoryStore, event, DID, OTHER_DID, POST } from './support/runtime.mjs';
 
 const { createAtprotoAuth } = await import('../src/server/index.ts');
 const { resolveConfig } = await import('../src/server/config.ts');
@@ -199,7 +199,7 @@ for (const kind of ['legacy', 'expired', 'tampered', 'missing-generation']) {
 	});
 }
 
-test('storage outages fail closed without destroying a valid cookie or session', { skip: durableMode && 'replaces store methods; see tests/durable-sessions.mjs' }, async () => {
+test('storage outages fail closed without destroying a valid cookie or session', { skip: d1Mode && 'replaces store methods; see tests/d1-sessions.mjs' }, async () => {
 	const ctx = await setup();
 	const cookie = await login(ctx);
 	const get = ctx.sessions.get;

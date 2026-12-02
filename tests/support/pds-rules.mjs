@@ -1,67 +1,45 @@
 import { DID } from './runtime.mjs';
+import { pdsModel } from './pds-model.mjs';
 
 /**
- * Replaces the scripted token endpoint with the reference PDS's refresh rules
- * (@atproto/oauth-provider, consumeRefreshToken/rotateToken): refresh tokens are single-use,
- * every refresh rotates, and presenting a used one deletes the whole grant.
- * A model written from the PDS source, not the PDS.
+ * Replaces the scripted authorization server and PDS with a model of the reference PDS's rules
+ * (see pds-model.mjs for what is and is not modelled). `delay` slows down refreshes.
  */
 export function pdsRules(t, { delay = 0 } = {}) {
-	const grants = new Map();
-	const stats = { refreshes: 0, replays: 0, tokenRequests: [] };
-	let n = 0;
-	const issue = (grant) => {
-		if (grant.refresh) grant.used.add(grant.refresh);
-		grant.refresh = `TEST-ONLY-refresh-${++n}`;
-		grant.access = `TEST-ONLY-access-${n}`;
-		return Response.json({
-			sub: grant.did, scope: grant.scope, token_type: 'DPoP', expires_in: 3600,
-			access_token: grant.access, refresh_token: grant.refresh
+	const model = pdsModel();
+	const options = { delay };
+	const wait = (request) =>
+		options.delay
+			? new Promise((resolve, reject) => {
+					const timer = setTimeout(resolve, options.delay);
+					request.signal.addEventListener('abort', () => {
+						clearTimeout(timer);
+						reject(request.signal.reason);
+					});
+				})
+			: undefined;
+	const base = t.fetch;
+	t.fetch = async (url, init = {}) => {
+		const request = url instanceof Request ? url : new Request(url, init);
+		const { hostname, pathname } = new URL(request.url);
+		if (hostname === 'pds.example.com' && pathname.startsWith('/xrpc/')) return model.resource(request);
+		if (pathname !== '/token' && pathname !== '/revoke') return base(request);
+		const body = new URLSearchParams(await request.text());
+		t.requests.push({ path: pathname, body, headers: request.headers });
+		if (pathname === '/revoke') return model.revoke(request, body);
+		return model.token(request, body, {
+			wait,
+			code: (code) => {
+				const value = t.tokens.get(code);
+				return value && { did: value.did ?? DID, scope: value.scope };
+			}
 		});
 	};
-	const invalid = (description) =>
-		Response.json({ error: 'invalid_grant', error_description: description }, { status: 400 });
-	const base = t.fetch;
-	t.fetch = async (url, options = {}) => {
-		const request = url instanceof Request ? url : new Request(url, options);
-		if (new URL(request.url).pathname !== '/token') return base(request);
-		const body = new URLSearchParams(await request.text());
-		t.requests.push({ path: '/token', body, headers: request.headers });
-		if (body.get('grant_type') === 'authorization_code') {
-			const value = t.tokens.get(body.get('code'));
-			if (!value) return invalid('Invalid code');
-			const grant = { did: value.did ?? DID, scope: value.scope, used: new Set() };
-			grants.set(`grant-${++n}`, grant);
-			return issue(grant);
-		}
-		const token = body.get('refresh_token');
-		stats.tokenRequests.push(token);
-		if (delay) {
-			await new Promise((resolve, reject) => {
-				const timer = setTimeout(resolve, delay);
-				request.signal.addEventListener('abort', () => {
-					clearTimeout(timer);
-					reject(request.signal.reason);
-				});
-			});
-		}
-		for (const [id, grant] of grants) {
-			if (grant.used.has(token)) {
-				grants.delete(id);
-				stats.replays++;
-				return invalid('Refresh token replayed');
-			}
-			if (grant.refresh === token) {
-				stats.refreshes++;
-				return issue(grant);
-			}
-		}
-		return invalid('Invalid refresh token');
-	};
 	return {
-		stats,
-		alive: (did = DID) => [...grants.values()].some((grant) => grant.did === did),
-		current: (did = DID) => [...grants.values()].find((grant) => grant.did === did)
+		stats: model.stats,
+		options,
+		alive: (did = DID) => model.alive(did),
+		current: (did = DID) => model.current(did)
 	};
 }
 

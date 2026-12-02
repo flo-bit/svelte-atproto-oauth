@@ -4,7 +4,7 @@ import type { SessionWithHistory } from './authorization.js';
 import type { ResolvedConfig } from './config.js';
 import { clientRequestLock } from './lock.js';
 
-/** Marks a session store that brings its own distributed, fenced lock (see stores/durable.ts). */
+/** Marks a session store that brings its own distributed, fenced lock (see stores/d1.ts). */
 export const SESSION_COORDINATOR = Symbol.for('svelte-atproto.session-coordinator');
 
 /** One DID's session, held either as a read-only snapshot or under the store's exclusive lock. */
