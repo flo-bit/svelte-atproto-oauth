@@ -555,7 +555,7 @@ export default {
 };
 ```
 
-Options: `table` (default `oauth_sessions`; pass the same name to `d1SessionSchema(table)` and `pruneD1Sessions(db, { table })` when one database serves several OAuth clients or networks), `leaseMs` (how long a refresh may hold the lock, default 30 s), `waitMs` (how long a request waits for the lock, default 10 s). Pass the `D1Database` binding instead of a name if you prefer; outside a SvelteKit request (a `scheduled` handler) a name is resolved from `cloudflare:workers`, which exists on SvelteKit 3 / adapter-cloudflare 8, so pass the binding there on SvelteKit 2. Do not set `requestLock`; it is not used for sessions with this store.
+Options: `table` (default `oauth_sessions`; pass the same name to `d1SessionSchema(table)` and `pruneD1Sessions(db, { table })` when one database serves several OAuth clients or networks), `leaseMs` (how long a refresh may hold the lock, default 30 s), `waitMs` (how long a request waits for the lock, default 10 s, at most 20 s: the OAuth SDK allows a session lookup 30 s in all, counted from before the wait). Pass the `D1Database` binding instead of a name if you prefer; outside a SvelteKit request (a `scheduled` handler) a name is resolved from `cloudflare:workers`, which exists on SvelteKit 3 / adapter-cloudflare 8, so pass the binding there on SvelteKit 2. Do not set `requestLock`; it is not used for sessions with this store.
 
 **Behaviour to know about**
 

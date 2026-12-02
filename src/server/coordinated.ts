@@ -1,7 +1,12 @@
 import type { Did } from '@atcute/lexicons';
 import type { Store, StoredSession } from '@atcute/oauth-node-client';
 import type { SessionWithHistory } from './authorization.js';
-import { SessionLockError, type SessionCoordinator, type SessionLease } from './session-lock.js';
+import {
+	MAX_SESSION_WAIT_MS,
+	SessionLockError,
+	type SessionCoordinator,
+	type SessionLease
+} from './session-lock.js';
 
 /** The SDK refreshes when a token expires within 10-40 s; below this the lock is taken first. */
 const LOCK_BELOW_MS = 45_000;
@@ -70,9 +75,10 @@ export function coordinate(
 	async function exclusively<T>(
 		did: Did,
 		operation: () => Promise<T>,
-		patient = false
+		patient = false,
+		waitMs?: number
 	): Promise<T> {
-		const lease = await coordinator.begin(did, { patient });
+		const lease = await coordinator.begin(did, { patient, waitMs });
 		try {
 			return await run(did, lease, operation);
 		} finally {
@@ -83,6 +89,7 @@ export function coordinate(
 	/** The SDK's lock around "read, refresh if needed, write". */
 	const lock = <T>(did: Did, operation: () => Promise<T>): Promise<T> =>
 		serialize(did, async () => {
+			const started = Date.now();
 			// Every token read asks the store, so a logout or new login elsewhere is seen at once.
 			const lease = await coordinator.begin(did, { unlessFreshFor: LOCK_BELOW_MS });
 			if (lease.exclusive) {
@@ -99,8 +106,10 @@ export function coordinate(
 				if (!escalated && !(error instanceof RefreshNeedsLock)) throw error;
 			}
 			// A forced refresh, a token that became stale meanwhile, or a session to delete:
-			// nothing was sent or changed yet, so start over under the lock.
-			return exclusively(did, operation);
+			// nothing was sent or changed yet, so start over under the lock. Both attempts run on
+			// the SDK's one timer: the second wait gets what the first left.
+			const left = Math.max(0, MAX_SESSION_WAIT_MS - (Date.now() - started));
+			return exclusively(did, operation, false, left);
 		});
 
 	const store: Store<Did, StoredSession> = {

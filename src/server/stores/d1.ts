@@ -2,6 +2,7 @@ import type { Did } from '@atcute/lexicons';
 import type { StoredSession } from '@atcute/oauth-node-client';
 import type { SessionWithHistory } from '../authorization.js';
 import {
+	MAX_SESSION_WAIT_MS,
 	SESSION_COORDINATOR,
 	SessionLockError,
 	type CoordinatedSessionStore,
@@ -25,7 +26,11 @@ export interface D1SessionOptions {
 	table?: string;
 	/** How long a refresh may hold the lock before others can take over. Default 30 s (2 to 60 s). */
 	leaseMs?: number;
-	/** How long a request waits for the lock before failing as temporarily unavailable. Default 10 s. */
+	/**
+	 * How long a request waits for the lock before failing as temporarily unavailable. Default
+	 * 10 s, at most 20 s: the OAuth SDK gives a session lookup 30 s in all, counted from before
+	 * the wait, and what follows the wait (finding the authorization server) has to fit in too.
+	 */
 	waitMs?: number;
 }
 
@@ -162,7 +167,7 @@ export function d1Sessions(
 ): CoordinatedSessionStore {
 	const table = tableName(options.table);
 	const leaseMs = clamp(options.leaseMs, DEFAULT_LEASE_MS, 2_000, 60_000);
-	const waitMs = clamp(options.waitMs, DEFAULT_WAIT_MS, 0, 60_000);
+	const waitMs = clamp(options.waitMs, DEFAULT_WAIT_MS, 0, MAX_SESSION_WAIT_MS);
 	/**
 	 * Part of a lease kept for storing the result: a token request is cut off this long before
 	 * the lease can be taken over.
@@ -249,12 +254,12 @@ export function d1Sessions(
 
 	async function begin(
 		did: Did,
-		opts: { unlessFreshFor?: number; patient?: boolean } = {}
+		opts: { unlessFreshFor?: number; patient?: boolean; waitMs?: number } = {}
 	): Promise<SessionLease> {
 		const db = await database();
 		const id = crypto.randomUUID();
 		// A login that already exchanged its code, and a logout, wait out a whole lease.
-		const limit = opts.patient ? leaseMs + 2_000 : waitMs;
+		const limit = opts.patient ? leaseMs + 2_000 : clamp(opts.waitMs, waitMs, 0, waitMs);
 		const started = Date.now();
 		for (let attempt = 0; ; attempt++) {
 			let heldFor = 0;

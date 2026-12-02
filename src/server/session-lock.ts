@@ -23,13 +23,25 @@ export interface SessionLease {
 	release(): Promise<void>;
 }
 
+/**
+ * Longest wait for the lock inside an SDK session lookup. `@atcute/oauth-node-client` starts a
+ * 30 s abort timer in `SessionGetter.get()` before it asks for the lock, with no way to pass a
+ * later one through `restore()`, and checks it when the lock is granted and again after
+ * resolving the issuer. Waiting 30 s would end in a timeout right after the lease was granted;
+ * 20 s leaves 10 s for what follows.
+ */
+export const MAX_SESSION_WAIT_MS = 20_000;
+
 export interface SessionCoordinator {
 	/**
 	 * Without options: waits (bounded) for the exclusive lock. With `unlessFreshFor`, returns a
 	 * snapshot instead when the stored access token stays valid for at least that long, or when
-	 * nothing is stored.
+	 * nothing is stored. `waitMs` shortens the wait for this call (it never lengthens it).
 	 */
-	begin(did: Did, options?: { unlessFreshFor?: number; patient?: boolean }): Promise<SessionLease>;
+	begin(
+		did: Did,
+		options?: { unlessFreshFor?: number; patient?: boolean; waitMs?: number }
+	): Promise<SessionLease>;
 	readonly leaseMs: number;
 }
 
