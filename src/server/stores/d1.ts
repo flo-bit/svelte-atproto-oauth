@@ -76,6 +76,9 @@ function tableName(table: string | undefined): string {
  * SQL that creates the session table. Put it in a migration of a D1 database that holds nothing
  * else: the rows contain refresh tokens and DPoP private keys.
  *
+ * `did` is the session's key: the account's DID, or `delegated:<owner DID>/<account DID>` for a
+ * delegated session.
+ *
  * Besides the session itself the table has columns for bulk questions an app may ask, all in
  * milliseconds since the epoch: `issued_at` and `refreshed_at` (this server's clock when the
  * grant was received and last refreshed), `access_token_expires_at`, `issuer`, `confidential`
@@ -196,7 +199,9 @@ export function d1Sessions(
 		releaseEmpty: `DELETE FROM ${table} WHERE did = ?1 AND lease_id = ?2 AND session_json IS NULL`,
 		release: `UPDATE ${table} SET lease_id = NULL, lease_expires_at = NULL
 			WHERE did = ?1 AND lease_id = ?2`,
-		clear: `DELETE FROM ${table}`
+		clear: `DELETE FROM ${table}`,
+		// A range, not LIKE: `%` and `_` are ordinary characters in a DID.
+		keys: `SELECT did FROM ${table} WHERE did >= ?1 AND did < ?2 AND session_json IS NOT NULL`
 	};
 
 	/** A missing binding or a session object must surface as what it is, not as "unavailable". */
@@ -432,6 +437,15 @@ export function d1Sessions(
 		async clear() {
 			const db = await database();
 			await run(() => rows(db, SQL.clear));
+		},
+		/** Every key with a stored session that starts with `prefix`, read from the primary. */
+		async keys(prefix: string) {
+			if (!prefix) throw new TypeError('atproto-oauth: a key prefix is required');
+			const db = await database();
+			const end = prefix.slice(0, -1) + String.fromCharCode(prefix.charCodeAt(prefix.length - 1) + 1);
+			return (await run(() => rows<{ did: string }>(db, SQL.keys, prefix, end)))
+				.map((row) => row.did)
+				.filter((key) => key.startsWith(prefix));
 		},
 		[SESSION_COORDINATOR]: { begin, leaseMs }
 	};
