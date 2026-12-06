@@ -164,37 +164,62 @@ test('a delegated callback cannot sign the browser in, at either callback', asyn
 	assert.equal((await restoreSession(forged, ctx.config)).did, null);
 });
 
-test('the mounted callback redirects without touching the session cookie', async () => {
+test('the callback path is the app\'s own route: handle serves only the client metadata', async () => {
 	const ctx = await setup();
 	const browser = await signIn(ctx, ALICE);
 	const cookie = browser.cookies.get('did');
-	const run = async (id, options) => {
-		browser.url = new URL(`/oauth/delegated/callback?${params(ctx, id, options)}`, browser.url);
-		browser.request = new Request(browser.url);
-		try {
-			await ctx.auth.handle({ event: browser, resolve: () => assert.fail('not intercepted') });
-			assert.fail('Expected redirect');
-		} catch (e) {
-			assert.equal(e.status, 303, e.message);
-			return e.location;
-		}
-	};
-	assert.equal(await run(await start(ctx, { returnTo: '/groups?tab=1' })), '/groups?tab=1');
+	const id = await start(ctx, { returnTo: '/groups?tab=1' });
+	// `handle` passes the callback on to the app, whose route calls finish().
+	browser.url = new URL(`/oauth/delegated/callback?${params(ctx, id)}`, browser.url);
+	browser.request = new Request(browser.url);
+	const before = exchanges(ctx);
+	assert.equal(await ctx.auth.handle({ event: browser, resolve: () => 'app route' }), 'app route');
+	assert.equal(exchanges(ctx), before, 'nothing was finished on the way');
+	assert.equal(stored(ctx).length, 0);
+	assert.equal(ctx.auth.handlers.delegatedCallback, undefined);
+
+	const result = await ctx.auth.delegated.finish();
+	assert.deepEqual(
+		{ ok: result.ok, returnTo: result.returnTo, account: result.account },
+		{ ok: true, returnTo: '/groups?tab=1', account: GROUP }
+	);
 	assert.equal(browser.cookies.get('did'), cookie);
 	assert.deepEqual(stored(ctx), [key(ALICE)]);
-	assert.equal(
-		await run(await start(ctx, { returnTo: '/groups?tab=1' }), { error: 'access_denied' }),
-		'/groups?tab=1&delegated_error=denied&error_code=access_denied'
-	);
-	assert.equal(await run('unknown'), '/?delegated_error=invalid_state');
-	assert.equal(browser.cookies.get('did'), cookie);
+});
 
-	// With `mountCallback: false` the app's own route is reached instead.
-	const own = await setup({ mountCallback: false });
-	const other = await signIn(own, ALICE);
-	other.url = new URL('/oauth/delegated/callback?state=x', other.url);
-	other.request = new Request(other.url);
-	assert.equal(await own.auth.handle({ event: other, resolve: () => 'app route' }), 'app route');
+test('an expired state, or one that is not a delegated flow, is refused before any exchange', async () => {
+	const ctx = await setup();
+	await signIn(ctx, ALICE);
+	const before = exchanges(ctx);
+	const refused = async (id) => {
+		assert.deepEqual(await finish(ctx, id), { ok: false, reason: 'invalid_state' });
+		assert.equal(exchanges(ctx), before);
+		assert.equal(stored(ctx).length, 0);
+	};
+
+	// The states store here never expires anything: the stored time is the only check.
+	const expired = await start(ctx);
+	ctx.states.data.get(`delegated:${expired}`).expiresAt = Date.now() - 1;
+	await refused(expired);
+	const timeless = await start(ctx);
+	delete ctx.states.data.get(`delegated:${timeless}`).expiresAt;
+	await refused(timeless);
+
+	// A main flow's state filed under a delegated key, with everything else a delegated flow
+	// has (owner, browser cookie), is still not one.
+	for (const kind of ['svelte-atproto/authorization', undefined]) {
+		const id = await start(ctx);
+		const state = ctx.states.data.get(`delegated:${id}`).userState;
+		if (kind) state.kind = kind;
+		else delete state.kind;
+		await refused(id);
+	}
+	const versioned = await start(ctx);
+	ctx.states.data.get(`delegated:${versioned}`).userState.version = 2;
+	await refused(versioned);
+
+	// Untouched, a flow from the same browser finishes.
+	assert.equal((await finish(ctx, await start(ctx))).ok, true);
 });
 
 test('a flow started by one person cannot be finished by another, or by nobody', async () => {
@@ -241,7 +266,12 @@ test('a sign-in that was replaced or signed out does not count as the person', a
 	await link(ctx);
 	const stale = event();
 	stale.cookies.set('did', browser.cookies.get('did'));
+	const record = structuredClone(ctx.sessions.data.get(key(ALICE)));
 	await ctx.auth.api.logout();
+	// Signing out ends the person's own session only: the delegated one is neither removed
+	// nor revoked.
+	assert.deepEqual(ctx.sessions.data.get(key(ALICE)), record);
+	assert.ok(!revoked(ctx).includes(record.tokenSet.access_token));
 	ctx.t.event = stale;
 	assert.equal(await ctx.auth.delegated.restore(GROUP), null);
 	assert.deepEqual(await ctx.auth.delegated.list(), []);
@@ -250,6 +280,12 @@ test('a sign-in that was replaced or signed out does not count as the person', a
 	// The session is the person's, not the browser's: it is there again after signing in.
 	await signIn(ctx, ALICE, event());
 	assert.deepEqual(await ctx.auth.delegated.list(), [GROUP]);
+	// To drop them with the sign-out: list and revoke first.
+	for (const account of await ctx.auth.delegated.list()) await ctx.auth.delegated.revoke(account);
+	await ctx.auth.api.logout();
+	assert.ok(revoked(ctx).includes(record.tokenSet.access_token));
+	await signIn(ctx, ALICE, event());
+	assert.deepEqual(await ctx.auth.delegated.list(), []);
 });
 
 test("one owner cannot list, use or remove another owner's session", async () => {
@@ -548,6 +584,10 @@ test('delegated sessions can live in a store of their own, and a store that cann
 	await link(other);
 	assert.equal(await other.auth.delegated.has(GROUP), true);
 	await assert.rejects(other.auth.delegated.list(), /cannot list/);
+	// A store's own `keys` of another shape is accepted as a store, and refused only by list().
+	bare.keys = () => bare.data.keys();
+	await assert.rejects(other.auth.delegated.list(), /cannot list/);
+	assert.equal((await other.auth.delegated.restore(GROUP)).did, GROUP);
 });
 
 test('the shipped stores list keys by prefix', async () => {

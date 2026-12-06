@@ -20,7 +20,7 @@ import {
 } from '@atcute/oauth-node-client';
 import { normalizeScope, safeReturnTo, validateScope, type Scope } from '../permissions/index.js';
 import type { SessionWithHistory } from './authorization.js';
-import type { AnyStore, ResolvedConfig, ResolvedDelegated } from './config.js';
+import type { AnyStore, KeyListing, ResolvedConfig, ResolvedDelegated } from './config.js';
 import { oauthErrorCode } from './error-code.js';
 import {
 	bindingHash,
@@ -127,7 +127,7 @@ export interface DelegatedStartInput {
 	account: string;
 	/** Exact request; defaults to `delegated.scope`, and must be within it. */
 	scope?: Scope;
-	/** Local absolute path, handed back by `finish()` and used by the mounted callback. */
+	/** Local absolute path, handed back by `finish()` to the person who started the flow. */
 	returnTo?: string;
 	/** Any JSON value of yours, kept server-side with the flow and handed back when it finishes. */
 	state?: unknown;
@@ -585,7 +585,7 @@ export function createDelegated(config: ResolvedConfig) {
 	}
 
 	/**
-	 * Finishes a flow from your own callback route (`mountCallback: false`). Sets no session
+	 * Finishes a flow, from your own route at `delegated.redirectPath`. Sets no session
 	 * cookie: the browser stays signed in as the person. Resolves with the outcome and throws
 	 * only what `accept` threw.
 	 */
@@ -607,16 +607,21 @@ export function createDelegated(config: ResolvedConfig) {
 		const d = settings();
 		const owner = await currentOwner();
 		if (!owner) return [];
-		const store = d.resolveSessions();
-		if (typeof store.keys !== 'function')
-			throw new TypeError(
-				'atproto-oauth: this session store cannot list delegated sessions. ' +
-					'Add `keys(prefix)` to it (see the stores shipped with this package).'
-			);
+		// Read here and nowhere in the store types: a store may have no `keys`, or one of its own.
+		const store = d.resolveSessions() as AnyStore & Partial<KeyListing>;
 		const prefix = `${PREFIX}${owner}/`;
+		const cannotList = () =>
+			new TypeError(
+				'atproto-oauth: this session store cannot list delegated sessions. ' +
+					'Add `keys(prefix: string): Promise<string[]>` to it (see the stores shipped with this package).'
+			);
+		if (typeof store.keys !== 'function') throw cannotList();
+		const keys: unknown = await store.keys(prefix);
+		if (!Array.isArray(keys)) throw cannotList();
 		const accounts = [
 			...new Set(
-				(await store.keys(prefix))
+				keys
+					.filter((key): key is string => typeof key === 'string')
 					.filter((key) => key.startsWith(prefix))
 					.map((key) => key.slice(prefix.length))
 					.filter((account): account is Did => isDid(account))

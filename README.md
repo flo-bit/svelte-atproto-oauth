@@ -104,7 +104,7 @@ That's it. `atproto.handle` mounts:
 - `POST /oauth/logout` — revoke + clear cookies
 - `POST /oauth/permissions` — request additional scopes without dropping previous request tokens
 
-With `delegated` configured (see [Delegated sessions](#delegated-sessions)) it also mounts that client's metadata and callback.
+With `delegated` configured (see [Delegated sessions](#delegated-sessions)) it also mounts that client's metadata; its callback is a route of your own.
 
 Per request, `event.locals.{ did, session, client }` is populated for any signed-in user.
 
@@ -329,6 +329,13 @@ export const atproto = createAtprotoAuth({
 const { url } = await atproto.delegated.start({ account: 'team.example.com', returnTo: '/team' });
 redirect(303, url);
 
+// src/routes/oauth/delegated/callback/+server.ts: where the authorization server returns to.
+export async function GET() {
+  const result = await atproto.delegated.finish();
+  if (result.ok) redirect(303, result.returnTo ?? '/team');
+  redirect(303, `/team?error=${result.reason}`);
+}
+
 // Later, on that person's requests:
 const accounts = await atproto.delegated.list();           // Did[]
 const team = await atproto.delegated.restore(accounts[0]); // { did, owner, session, client } | null
@@ -336,29 +343,37 @@ if (team) await team.client.post('com.atproto.repo.createRecord', { input });
 await atproto.delegated.revoke(accounts[0]);
 ```
 
-This is a second OAuth client beside the main one. It has its own `client_id` (its metadata URL) and callback, and shares the main client's key and JWKS, `origin`, `requestLock` and network settings. `atproto.handle` mounts:
+This is a second OAuth client beside the main one. It has its own `client_id` (its metadata URL) and callback, and shares the main client's key and JWKS, `origin`, `requestLock` and network settings. `atproto.handle` mounts one route for it:
 
 - `GET /oauth/delegated/client-metadata.json`: the client metadata
-- `GET /oauth/delegated/callback`: finishes a flow and redirects to its `returnTo` (default `/`). On failure it adds `?delegated_error=<reason>`, and `&error_code=<code>` when the authorization server reported a standard OAuth error code.
 
-There is no route that starts a flow: which accounts a person may link is your decision, so call `start()` from your own code.
+The other two are yours:
+
+- **The callback** (`redirectPath`, default `/oauth/delegated/callback`) is a route of your app that calls `finish()` and sends the person on, as above. The library does not serve it: where to go after each outcome is your app's to say. Without that route the authorization server returns to a 404.
+- **Starting a flow.** Which accounts a person may link is your decision, so call `start()` from your own code. Put it behind a POST: a form action or a remote function, never a GET that takes the account from the URL. Such a link would let anyone send a signed-in person to an approval page for an account of the sender's choosing.
+
+**Signing out does not end delegated sessions.** `api.logout()` ends the person's own session only. It neither removes nor revokes their delegated sessions, which are available again as soon as that person signs in again, in any browser. If signing out should end your app's access to those accounts too, revoke them first:
+
+```ts
+for (const account of await atproto.delegated.list()) await atproto.delegated.revoke(account);
+await atproto.api.logout();
+```
 
 | `delegated` field | Default | Notes |
 |---|---|---|
 | `scope` | — | Required. Everything this client may request; must include `atproto`. `start({ scope })` can ask for less |
-| `metadataPath` / `redirectPath` | `/oauth/delegated/client-metadata.json`, `/oauth/delegated/callback` | Must differ from every main path |
+| `metadataPath` / `redirectPath` | `/oauth/delegated/client-metadata.json`, `/oauth/delegated/callback` | Must differ from every main path. `redirectPath` is served by your own route |
 | `metadata` | — | `client_name`, `client_uri`, `logo_uri`, `policy_uri`, `tos_uri`, shown by the authorization server. Absolute URLs. Not used by the loopback client |
 | `sessions` | the main `sessions` store | A store of their own for delegated sessions, for example `cloudflareKV('OAUTH_SESSIONS', { ttl })` or a second D1 table |
 | `sessionTtl` | 90 days | Seconds a session stays usable after it was stored or last refreshed |
 | `network` | the main network settings | A network profile for this client's requests, for example one with a time limit |
-| `mountCallback` | `true` | `false`: `handle` leaves `redirectPath` to your own route, which calls `finish()` |
 | `accept` | keep every grant | See below |
 
 ### API
 
 ```ts
 atproto.delegated.start({ account, scope?, returnTo?, state? }) // → { url }
-atproto.delegated.finish(params?)   // → DelegatedResult, for your own callback route
+atproto.delegated.finish(params?)   // → DelegatedResult, in your callback route
 atproto.delegated.list()            // → Did[], no session is restored or refreshed
 atproto.delegated.has(account)      // → boolean, one store read
 atproto.delegated.restore(account, { refresh? }) // → { did, owner, session, client } | null
@@ -383,9 +398,9 @@ accept: ({ owner, account, scope, requestedScope, state, tokenResponse, session,
 
 `scope` is what was granted. `tokenResponse` is the authorization server's answer to the code exchange without the tokens, for fields a server adds of its own. `session` and `client` are the new session, held in memory, for a request your decision depends on. The library applies no policy of its own here: which scopes are enough, who approved, and what roles mean are yours to check.
 
-### Your own callback route
+### The callback route
 
-With `mountCallback: false`, serve `redirectPath` yourself:
+Your route at `redirectPath` calls `finish()`, which reads the request's query, completes the flow and resolves with the outcome. It sets no cookie and never redirects; it throws only what `accept` threw. On success the result has `account`, `scope`, and the `returnTo` and `state` given to `start()`. `returnTo` was checked to be a local path when the flow started.
 
 ```ts
 // src/routes/oauth/delegated/callback/+server.ts
@@ -396,7 +411,7 @@ export async function GET() {
 }
 ```
 
-`result.reason` is one of:
+Otherwise `result.reason` is one of:
 
 | Reason | Meaning |
 |---|---|
@@ -416,6 +431,8 @@ export async function GET() {
 - **A delegated session is not restorable from a cookie.** It is stored under `delegated:<owner DID>/<account DID>`, never under a DID, so the `did` cookie, `api.restoreSession(did)` and `api.getGrantInfo(did)` cannot reach it, also when both kinds share a store. The account can still sign in to your app itself through the main client; that is a separate session.
 - **A flow belongs to the person and browser that started it.** The state names the person and a per-flow cookie of that browser. Anyone else finishing it gets nothing, and no code is exchanged.
 - **One person cannot use another's session.** Every lookup is for the signed-in person's own key, and a stored record names its owner and is ignored under any other.
+
+Not guaranteed, on purpose: **a delegated session does not end when the person signs out.** It belongs to the person, not to a browser or a login. `api.logout()` leaves it stored and its grant live; nobody can use it while that person is signed out, and it is usable again after their next sign-in. To drop it, call `list()` and `revoke()` before `logout()`.
 
 These hold for the library's API. Code that reads the session store directly is outside them.
 
@@ -613,7 +630,7 @@ import { cloudflareKV } from '@svelte-atproto/oauth/server/stores/cloudflare';
 import { upstashRedis } from '@svelte-atproto/oauth/server/stores/upstash';
 ```
 
-Or implement your own — anything matching atcute's `Store<K, V>` interface works. Session adapters must preserve the extra `svelteAtproto` request-history, `svelteAtprotoGrant` times, `svelteAtprotoSessionId` login-generation and `svelteAtprotoDelegated` owner fields, and must not assume a session key is a DID (delegated sessions use `delegated:<owner>/<account>`). The shipped stores also have `keys(prefix)`, which `delegated.list()` needs; `/server` exports `SessionWithHistory` and `AuthorizationHistory` types.
+Or implement your own — anything matching atcute's `Store<K, V>` interface works. Session adapters must preserve the extra `svelteAtproto` request-history, `svelteAtprotoGrant` times, `svelteAtprotoSessionId` login-generation and `svelteAtprotoDelegated` owner fields, and must not assume a session key is a DID (delegated sessions use `delegated:<owner>/<account>`). The shipped stores also have `keys(prefix)`, which `delegated.list()` needs and nothing else does; `/server` exports `SessionWithHistory` and `AuthorizationHistory` types.
 
 For multiple workers, sessions need strongly consistent storage and a lock that all workers share. On Cloudflare use `cloudflareD1Sessions` (next section). Elsewhere, configure `requestLock(name, operation)` with a distributed lock and use a strongly consistent store. Cloudflare KV is eventually consistent: a lock around it does not help, because the next worker can still read the old tokens. State storage must support timely, single-use callback consumption; KV is fine for that.
 

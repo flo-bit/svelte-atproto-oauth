@@ -177,25 +177,7 @@ export function createHandlers(config: ResolvedConfig) {
 			return json({ error: 'oauth_client_misconfigured' }, { status: 500 });
 		}
 	};
-	/** Sets no session cookie: the browser stays signed in as the person who started the flow. */
-	const delegatedCallback: RequestHandler = async (event) => {
-		if (!config.delegated) return json({ error: 'not_found' }, { status: 404 });
-		const result = await delegated.finish(event.url.searchParams);
-		const returnTo = safeReturnTo(result.returnTo) ?? '/';
-		if (result.ok) redirect(303, returnTo);
-		const destination = new URL(returnTo, 'https://return.invalid');
-		destination.searchParams.set('delegated_error', result.reason);
-		if (result.code) destination.searchParams.set('error_code', result.code);
-		else destination.searchParams.delete('error_code');
-		redirect(
-			303,
-			safeReturnTo(destination.pathname + destination.search + destination.hash) ??
-				`/?delegated_error=${result.reason}`
-		);
-	};
-	return {
-		metadata, jwks, callback, login, permissions, logout, delegatedMetadata, delegatedCallback
-	};
+	return { metadata, jwks, callback, login, permissions, logout, delegatedMetadata };
 }
 
 export type Handlers = ReturnType<typeof createHandlers>;

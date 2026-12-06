@@ -26,11 +26,13 @@ export type StatesStore = Store<string, StoredState>;
 // type parameters are specified; we accept any compatible store and cast
 // internally when handing off to atcute's strict `OAuthClientStores`.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-export type AnyStore = Store<string, any> & Partial<KeyListing>;
+export type AnyStore = Store<string, any>;
 
 /**
  * What a store needs besides `Store` so that delegated sessions can be listed: every key that
- * starts with `prefix`. The stores shipped with this package have it.
+ * starts with `prefix`. The stores shipped with this package have it. Not part of `AnyStore`:
+ * a store is never required to have it, and one whose `keys` is something else is still accepted
+ * (`delegated.list()` then fails when it is called).
  */
 export interface KeyListing {
 	keys(prefix: string): Promise<string[]>;
@@ -57,7 +59,10 @@ export interface DelegatedConfig {
 	/** Path of this client's metadata, which is its client_id. Default `/oauth/delegated/client-metadata.json`. */
 	metadataPath?: string;
 
-	/** Path the authorization server returns to. Default `/oauth/delegated/callback`. */
+	/**
+	 * Path the authorization server returns to. Default `/oauth/delegated/callback`. The library
+	 * does not serve it: your own route there calls `atproto.delegated.finish()`.
+	 */
 	redirectPath?: string;
 
 	/** Shown by the authorization server when it asks for approval. Absolute URLs. */
@@ -86,13 +91,6 @@ export interface DelegatedConfig {
 	network?: AtprotoNetwork;
 
 	/**
-	 * `false`: `handle` does not serve `redirectPath`; your own route there calls
-	 * `atproto.delegated.finish()`. Default `true`: `handle` finishes the flow and redirects to
-	 * the flow's `returnTo`.
-	 */
-	mountCallback?: boolean;
-
-	/**
 	 * Decides whether a new grant is kept. Runs after the code was exchanged and before anything
 	 * is stored. Return `true` to keep it. On `false` or `{ reject }` the grant is revoked,
 	 * nothing is stored, and a session the owner already holds for that account stays as it is.
@@ -109,7 +107,6 @@ export interface ResolvedDelegated {
 	sessionTtlMs: number;
 	identity: IdentityOptions;
 	fetch: typeof globalThis.fetch | undefined;
-	mountCallback: boolean;
 	accept: DelegatedConfig['accept'];
 	resolveSessions: () => AnyStore;
 }
@@ -337,7 +334,6 @@ export function resolveConfig(c: AtprotoAuthConfig): ResolvedConfig {
 			sessionTtlMs: ttl * 1000,
 			identity: own ?? identity,
 			fetch: own ? networkFetch(own) : fetchThis,
-			mountCallback: d.mountCallback ?? true,
 			accept: d.accept,
 			resolveSessions: d.sessions
 				? asFactory(d.sessions, memSessions, 'sessions')

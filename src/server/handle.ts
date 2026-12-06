@@ -50,11 +50,9 @@ function matchHandler(
 		if (path === config.metadataPath) return handlers.metadata(event);
 		if (path === config.jwksPath) return handlers.jwks(event);
 		if (path === config.redirectPath) return handlers.callback(event);
-		if (config.delegated) {
-			if (path === config.delegated.metadataPath) return handlers.delegatedMetadata(event);
-			if (config.delegated.mountCallback && path === config.delegated.redirectPath)
-				return handlers.delegatedCallback(event);
-		}
+		// The delegated callback is the app's own route: it calls `delegated.finish()`.
+		if (config.delegated && path === config.delegated.metadataPath)
+			return handlers.delegatedMetadata(event);
 	}
 	if (method === 'POST') {
 		if (path === config.loginPath) return handlers.login(event);
