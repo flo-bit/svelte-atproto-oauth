@@ -25,7 +25,7 @@ export interface KVNamespaceLike {
 		options?: { expirationTtl?: number }
 	): Promise<void>;
 	delete(key: string): Promise<void>;
-	list(options?: { cursor?: string }): Promise<{
+	list(options?: { cursor?: string; prefix?: string }): Promise<{
 		keys: { name: string }[];
 		list_complete: boolean;
 		cursor?: string;
@@ -169,6 +169,8 @@ function warnMissingBindingOnce(bindingName: string): void {
 	);
 }
 
+type KVStore<K extends string, V> = Store<K, V> & { keys(prefix: string): Promise<K[]> };
+
 class CloudflareKVStore<K extends string, V> implements Store<K, V> {
 	constructor(
 		private readonly kv: KVNamespaceLike,
@@ -188,6 +190,18 @@ class CloudflareKVStore<K extends string, V> implements Store<K, V> {
 
 	async delete(key: K): Promise<void> {
 		await this.kv.delete(key);
+	}
+
+	/** Every key that starts with `prefix`. A KV listing can lag behind a write by a minute. */
+	async keys(prefix: string): Promise<K[]> {
+		const found: K[] = [];
+		let cursor: string | undefined;
+		do {
+			const r = await this.kv.list({ prefix, cursor });
+			for (const k of r.keys) if (k.name.startsWith(prefix)) found.push(k.name as K);
+			cursor = r.list_complete ? undefined : r.cursor;
+		} while (cursor);
+		return found;
 	}
 
 	async clear(): Promise<void> {
@@ -234,6 +248,10 @@ class LazyCloudflareKVStore<K extends string, V> implements Store<K, V> {
 	async clear(): Promise<void> {
 		return (await this.resolve()).clear();
 	}
+
+	async keys(prefix: string): Promise<K[]> {
+		return (await this.resolve()).keys(prefix);
+	}
 }
 
 /**
@@ -254,15 +272,15 @@ class LazyCloudflareKVStore<K extends string, V> implements Store<K, V> {
 export function cloudflareKV<K extends string, V>(
 	bindingName: string,
 	opts?: CloudflareKVOptions
-): () => Store<K, V> | undefined;
+): () => KVStore<K, V> | undefined;
 export function cloudflareKV<K extends string, V>(
 	namespace: KVNamespaceLike,
 	opts?: CloudflareKVOptions
-): Store<K, V>;
+): KVStore<K, V>;
 export function cloudflareKV<K extends string, V>(
 	arg: string | KVNamespaceLike,
 	opts: CloudflareKVOptions = {}
-): Store<K, V> | (() => Store<K, V> | undefined) {
+): KVStore<K, V> | (() => KVStore<K, V> | undefined) {
 	if (typeof arg === 'string') {
 		return () => {
 			const ns = lookupBindingSync(arg);

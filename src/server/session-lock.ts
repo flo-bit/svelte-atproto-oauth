@@ -2,7 +2,7 @@ import type { Did } from '@atcute/lexicons';
 import type { Store, StoredSession } from '@atcute/oauth-node-client';
 import type { SessionWithHistory } from './authorization.js';
 import type { ResolvedConfig } from './config.js';
-import { clientRequestLock } from './lock.js';
+import { clientRequestLock, type RequestLock } from './lock.js';
 
 /** Marks a session store that brings its own distributed, fenced lock (see stores/d1.ts). */
 export const SESSION_COORDINATOR = Symbol.for('svelte-atproto.session-coordinator');
@@ -47,6 +47,7 @@ export interface SessionCoordinator {
 
 export type CoordinatedSessionStore = Store<Did, StoredSession> & {
 	[SESSION_COORDINATOR]: SessionCoordinator;
+	keys(prefix: string): Promise<string[]>;
 };
 
 export function sessionCoordinator(store: unknown): SessionCoordinator | undefined {
@@ -89,16 +90,29 @@ export function txStore(did: Did, tx: SessionTx): Store<Did, StoredSession> {
  * as strong as that lock and the store's consistency. A coordinated store uses its own lock.
  * At most one write per transaction: a coordinated store's write also releases the lock.
  */
-export async function withSession<T>(
+export function withSession<T>(
 	config: ResolvedConfig,
 	did: Did,
 	operation: (tx: SessionTx) => Promise<T>,
 	options: { readOnly?: boolean; patient?: boolean } = {}
 ): Promise<T> {
-	const store = config.resolveSessions() as Store<Did, StoredSession>;
+	return withStoredSession(
+		config.resolveSessions() as Store<Did, StoredSession>,
+		clientRequestLock(config), did, operation, options
+	);
+}
+
+/** `withSession` for any session store and the lock that goes with it (see delegated.ts). */
+export async function withStoredSession<T>(
+	store: Store<Did, StoredSession>,
+	lock: RequestLock,
+	did: Did,
+	operation: (tx: SessionTx) => Promise<T>,
+	options: { readOnly?: boolean; patient?: boolean } = {}
+): Promise<T> {
 	const coordinator = sessionCoordinator(store);
 	if (!coordinator) {
-		return clientRequestLock(config)(`oauth-session-${did}`, () =>
+		return lock(`oauth-session-${did}`, () =>
 			operation({
 				get: async () => (await store.get(did)) as SessionWithHistory | undefined,
 				set: async (session) => void (await store.set(did, session)),

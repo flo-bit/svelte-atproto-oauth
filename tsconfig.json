@@ -17,6 +17,6 @@
 		"sourceMap": true,
 		"types": ["node"]
 	},
-	"include": ["src/**/*.ts"],
+	"include": ["src/**/*.ts", "tests/types/**/*.ts"],
 	"exclude": ["node_modules", "dist"]
 }

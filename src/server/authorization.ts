@@ -23,6 +23,8 @@ export type SessionWithHistory = StoredSession & {
 	svelteAtprotoGrant?: GrantTimes;
 	/** Login generation: survives refreshes/upgrades, but not logout or a new login. */
 	svelteAtprotoSessionId?: string;
+	/** Only on a delegated session: whose it is, and until when it may be used. */
+	svelteAtprotoDelegated?: { version: 1; owner: Did; expiresAt: number };
 };
 
 /** Stored inside the OAuth library's single-use state, not a shared browser cookie. */

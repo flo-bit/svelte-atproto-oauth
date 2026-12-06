@@ -22,3 +22,11 @@ export function clientRequestLock(config: ResolvedConfig): RequestLock {
 		: `loopback:${config.devPort}${config.redirectPath}`;
 	return (name, operation) => config.requestLock(`${prefix}:${name}`, operation);
 }
+/** The delegated client's lock: its own client, and each owner's sessions, apart from the rest. */
+export function delegatedRequestLock(config: ResolvedConfig, owner: string | null): RequestLock {
+	const d = config.delegated!;
+	const client = config.origin
+		? config.origin + d.metadataPath
+		: `loopback:${config.devPort}${d.redirectPath}`;
+	return (name, operation) => config.requestLock(`${client}:${owner ?? ''}:${name}`, operation);
+}

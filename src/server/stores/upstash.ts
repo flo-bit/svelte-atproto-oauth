@@ -53,6 +53,24 @@ class UpstashRedisStore<K extends string, V> implements Store<K, V> {
 		await this.cmd<number>(['DEL', this.k(key)]);
 	}
 
+	/** Every key that starts with `prefix` (after the store's own prefix). */
+	async keys(prefix: string): Promise<K[]> {
+		const own = this.opts.prefix ?? '';
+		// Glob characters in a key are matched as themselves.
+		const pattern = `${(own + prefix).replace(/[\\*?[\]]/g, '\\$&')}*`;
+		const found: K[] = [];
+		let cursor = '0';
+		do {
+			const [next, keys] = await this.cmd<[string, string[]]>([
+				'SCAN', cursor, 'MATCH', pattern, 'COUNT', 1000
+			]);
+			for (const key of keys)
+				if (key.startsWith(own + prefix)) found.push(key.slice(own.length) as K);
+			cursor = next;
+		} while (cursor !== '0');
+		return [...new Set(found)];
+	}
+
 	async clear(): Promise<void> {
 		// Refuse without a prefix — calling DEL across an unscoped database
 		// would wipe data this store doesn't own. Pass `prefix` to enable.
@@ -79,6 +97,8 @@ class UpstashRedisStore<K extends string, V> implements Store<K, V> {
 	}
 }
 
-export function upstashRedis<K extends string, V>(opts: UpstashOptions): Store<K, V> {
+export function upstashRedis<K extends string, V>(
+	opts: UpstashOptions
+): Store<K, V> & { keys(prefix: string): Promise<K[]> } {
 	return new UpstashRedisStore<K, V>(opts);
 }
