@@ -104,6 +104,8 @@ That's it. `atproto.handle` mounts:
 - `POST /oauth/logout` — revoke + clear cookies
 - `POST /oauth/permissions` — request additional scopes without dropping previous request tokens
 
+With `delegated` configured (see [Delegated sessions](#delegated-sessions)) it also mounts that client's metadata and callback.
+
 Per request, `event.locals.{ did, session, client }` is populated for any signed-in user.
 
 ## Entry points
@@ -136,6 +138,7 @@ atproto.api.logout()              // deletes the stored session, revokes it, cle
 atproto.api.getSession()          // → { did, session, client } from event.locals
 atproto.api.restoreSession(did)   // → { did, session, client } | null, for any stored account
 atproto.api.getGrantInfo(did)     // → issue/refresh times and lifetime estimates, or null
+atproto.delegated.{start,finish,list,has,restore,revoke}  // sessions on accounts the signed-in person was approved for
 ```
 
 `logout()` deletes the stored session first and revokes the grant at the authorization server afterwards. If the stored session could not be deleted (session store unreachable, lock busy) it throws a 503 and leaves the cookies in place, so the person is not told they signed out while `restoreSession(did)` would still work; A failed revocation is logged and does not fail the logout. If the session was read but deleting it then failed, the grant is still revoked at the authorization server and the call still fails. The `/client` `logout()` helper rejects instead of redirecting whenever the request failed or the response was not a success, including a network error; catch it and tell the person they may still be signed in.
@@ -162,6 +165,7 @@ Signed session cookies include a login-generation identifier and a server-checke
 | `redirectPath` / `metadataPath` / `jwksPath` / `loginPath` / `logoutPath` / `permissionsPath` | `/oauth/...` | Override path defaults |
 | `requestLock` | Process-local lock | Multi-worker deployments need a distributed lock **and strongly consistent session storage**; on Cloudflare use `cloudflareD1Sessions` instead |
 | `grantLifetimes` | Reference PDS limits | Limits assumed by `getGrantInfo` for an authorization server |
+| `delegated` | — | A second client for sessions on other accounts; see [Delegated sessions](#delegated-sessions) |
 | `plc` / `doh` | Public PLC / Cloudflare DoH | Override identity endpoints |
 | `actorResolver` / `handleResolver` / `didDocumentResolver` | Local resolution | Inject atcute-compatible resolvers; actor override failures do not retry the defaults |
 | `fetch` / `network` | Global fetch / public endpoints | Custom server transport or shared network profile (configure transport on the profile when using both) |
@@ -303,6 +307,129 @@ Removing a declaration does not revoke existing access. An upgrade retaining a n
 **Logout can fail, with every store:** `atproto.api.logout()` throws a 503 when the stored session could not be deleted, and the `/client` `logout()` helper rejects (and does not redirect) when the request failed or the response was not a success. Earlier versions cleared the cookies and redirected regardless. Handle the rejection, for example `logout().catch(() => (message = 'Could not sign out. Try again.'))`; a bare `onclick={logout}` leaves an unhandled rejection.
 
 After upgrading from 0.3.x, remove hooks that manually append `oauth_return_to` and keep passing `returnTo`. Existing scaffolded apps also need the hardened login-page return-path validator; updating the addon does not rewrite generated files.
+
+## Delegated sessions
+
+For acting as another account that the signed-in person was approved for: a group, an organization's account, a shared account. The person approves your app once at that account's authorization server; your server keeps an OAuth session on the account, stored under the person, and uses it on that person's requests. The browser stays signed in as the person and never becomes the other account.
+
+```ts
+// src/lib/atproto/index.ts
+export const atproto = createAtprotoAuth({
+  // ... the main client, as before
+  delegated: {
+    scope: ['atproto', 'repo:app.example.event'],
+    // Runs before anything is stored. Return true to keep the grant.
+    accept: ({ scope }) => scope.includes('repo:app.example.event') || { reject: 'cannot-post' }
+  }
+});
+```
+
+```ts
+// A form action or remote function of a signed-in person. Decide first which accounts they may link.
+const { url } = await atproto.delegated.start({ account: 'team.example.com', returnTo: '/team' });
+redirect(303, url);
+
+// Later, on that person's requests:
+const accounts = await atproto.delegated.list();           // Did[]
+const team = await atproto.delegated.restore(accounts[0]); // { did, owner, session, client } | null
+if (team) await team.client.post('com.atproto.repo.createRecord', { input });
+await atproto.delegated.revoke(accounts[0]);
+```
+
+This is a second OAuth client beside the main one. It has its own `client_id` (its metadata URL) and callback, and shares the main client's key and JWKS, `origin`, `requestLock` and network settings. `atproto.handle` mounts:
+
+- `GET /oauth/delegated/client-metadata.json`: the client metadata
+- `GET /oauth/delegated/callback`: finishes a flow and redirects to its `returnTo` (default `/`). On failure it adds `?delegated_error=<reason>`, and `&error_code=<code>` when the authorization server reported a standard OAuth error code.
+
+There is no route that starts a flow: which accounts a person may link is your decision, so call `start()` from your own code.
+
+| `delegated` field | Default | Notes |
+|---|---|---|
+| `scope` | — | Required. Everything this client may request; must include `atproto`. `start({ scope })` can ask for less |
+| `metadataPath` / `redirectPath` | `/oauth/delegated/client-metadata.json`, `/oauth/delegated/callback` | Must differ from every main path |
+| `metadata` | — | `client_name`, `client_uri`, `logo_uri`, `policy_uri`, `tos_uri`, shown by the authorization server. Absolute URLs. Not used by the loopback client |
+| `sessions` | the main `sessions` store | A store of their own for delegated sessions, for example `cloudflareKV('OAUTH_SESSIONS', { ttl })` or a second D1 table |
+| `sessionTtl` | 90 days | Seconds a session stays usable after it was stored or last refreshed |
+| `network` | the main network settings | A network profile for this client's requests, for example one with a time limit |
+| `mountCallback` | `true` | `false`: `handle` leaves `redirectPath` to your own route, which calls `finish()` |
+| `accept` | keep every grant | See below |
+
+### API
+
+```ts
+atproto.delegated.start({ account, scope?, returnTo?, state? }) // → { url }
+atproto.delegated.finish(params?)   // → DelegatedResult, for your own callback route
+atproto.delegated.list()            // → Did[], no session is restored or refreshed
+atproto.delegated.has(account)      // → boolean, one store read
+atproto.delegated.restore(account, { refresh? }) // → { did, owner, session, client } | null
+atproto.delegated.revoke(account)   // → void
+atproto.delegated.metadata          // the client metadata document
+```
+
+Every method acts for the person signed in on the current request, and none accepts another owner. Signed out, `start` and `revoke` throw 401, `list` is empty, `has` is false and `restore` is `null`. Without `delegated` in the config every method throws.
+
+- `start` takes a DID or handle and goes to whatever authorization server that account names. `state` is any JSON value of yours; it is kept on the server with the flow and handed back when it finishes.
+- `restore` resolves `null` when the person holds no usable session for the account (never approved, removed, expired, revoked) and throws when that could not be determined (network or storage failure, busy lock). `refresh: true` forces a token refresh; `refresh: false` skips the refresh, so a grant that has ended shows at the first request instead. Restore per request and keep the result on the server.
+- `revoke` removes the session here and then revokes the grant at the authorization server. A failed revocation is logged and does not fail the call. If the stored session could not be removed it throws 503.
+- A new approval for an account the person already holds replaces the stored session, and the grant it replaced is revoked once the new one is stored.
+
+### Deciding whether to keep a grant
+
+`accept(grant)` runs after the code was exchanged and before anything is stored. Return `true` to keep the grant. `false` or `{ reject: value }` revokes the new grant, stores nothing, and leaves a session the person already holds for that account as it was; `finish()` then reports `rejected` with your value as `rejection`. If the hook throws, the grant is revoked and the error is rethrown.
+
+```ts
+accept: ({ owner, account, scope, requestedScope, state, tokenResponse, session, client }) => { /* ... */ }
+```
+
+`scope` is what was granted. `tokenResponse` is the authorization server's answer to the code exchange without the tokens, for fields a server adds of its own. `session` and `client` are the new session, held in memory, for a request your decision depends on. The library applies no policy of its own here: which scopes are enough, who approved, and what roles mean are yours to check.
+
+### Your own callback route
+
+With `mountCallback: false`, serve `redirectPath` yourself:
+
+```ts
+// src/routes/oauth/delegated/callback/+server.ts
+export async function GET() {
+  const result = await atproto.delegated.finish();
+  if (result.ok) redirect(303, result.returnTo ?? `/accounts/${result.account}`);
+  redirect(303, `/accounts?error=${result.reason}`);
+}
+```
+
+`result.reason` is one of:
+
+| Reason | Meaning |
+|---|---|
+| `invalid_state` | Unknown, expired or already used state, or another browser than the one that started. Nothing was spent |
+| `signed_out` / `owner_mismatch` | Nobody, or someone else than the person who started the flow, is signed in. The state is spent |
+| `denied` | The person declined at the authorization server |
+| `failed` | The authorization server refused; `code` has its OAuth error code if it sent a standard one |
+| `unavailable` | No answer from the authorization server, or the session could not be stored. Try again |
+| `account_mismatch` | Another account was authorized than the one asked for (`authorized`). That grant was revoked |
+| `rejected` | `accept` did not keep the grant |
+
+`owner`, `returnTo` and `state` are in the result only when the person who started the flow is the one finishing it.
+
+### What is guaranteed
+
+- **A delegated session never signs the browser in.** The delegated callback sets no session cookie. Its sign-in state is kept apart from the main client's and carries its own marker, so the main callback rejects it, and the delegated callback rejects a main one.
+- **A delegated session is not restorable from a cookie.** It is stored under `delegated:<owner DID>/<account DID>`, never under a DID, so the `did` cookie, `api.restoreSession(did)` and `api.getGrantInfo(did)` cannot reach it, also when both kinds share a store. The account can still sign in to your app itself through the main client; that is a separate session.
+- **A flow belongs to the person and browser that started it.** The state names the person and a per-flow cookie of that browser. Anyone else finishing it gets nothing, and no code is exchanged.
+- **One person cannot use another's session.** Every lookup is for the signed-in person's own key, and a stored record names its owner and is ignored under any other.
+
+These hold for the library's API. Code that reads the session store directly is outside them.
+
+### Storage
+
+Delegated sessions follow the same rules as main sessions. On more than one worker they need strongly consistent storage and a shared lock: with `cloudflareD1Sessions` each delegated session is its own row in the same table (the `did` column then holds `delegated:<owner>/<account>`), with the same fenced refresh lock, and `pruneD1Sessions` removes idle ones. With other stores `requestLock` is used, named per client and owner; Cloudflare KV has the limits described under [Stores](#stores).
+
+A session expires `sessionTtl` after it was stored or last refreshed. An expired one is never refreshed and reads as none. Set a matching TTL on a KV or Upstash store used only for delegated sessions so the records are also removed.
+
+`list()` needs a store that can list keys by prefix. The stores shipped here can. For your own store add `keys(prefix: string): Promise<string[]>`; without it `list()` throws a `TypeError` and everything else works. A Cloudflare KV listing can lag behind a write by up to a minute; `has()` and `restore()` read the key itself.
+
+### Development (loopback)
+
+Delegated sessions also work with the loopback client used when `origin` is empty in dev: a loopback `client_id` is made of its redirect URI and scope, so the second callback path is a second client. It is a public client, so `metadata` is not shown, and its grants last two weeks at most on the reference PDS (sessions expire here after 14 days in that mode, whatever `sessionTtl` says). An authorization server may refuse loopback clients altogether; that is its own policy, and `start()` then throws its 400.
 
 ## Helpers (`/helper`)
 
@@ -486,7 +613,7 @@ import { cloudflareKV } from '@svelte-atproto/oauth/server/stores/cloudflare';
 import { upstashRedis } from '@svelte-atproto/oauth/server/stores/upstash';
 ```
 
-Or implement your own — anything matching atcute's `Store<K, V>` interface works. Session adapters must preserve the extra `svelteAtproto` request-history, `svelteAtprotoGrant` times and `svelteAtprotoSessionId` login-generation fields; `/server` exports `SessionWithHistory` and `AuthorizationHistory` types.
+Or implement your own — anything matching atcute's `Store<K, V>` interface works. Session adapters must preserve the extra `svelteAtproto` request-history, `svelteAtprotoGrant` times, `svelteAtprotoSessionId` login-generation and `svelteAtprotoDelegated` owner fields, and must not assume a session key is a DID (delegated sessions use `delegated:<owner>/<account>`). The shipped stores also have `keys(prefix)`, which `delegated.list()` needs; `/server` exports `SessionWithHistory` and `AuthorizationHistory` types.
 
 For multiple workers, sessions need strongly consistent storage and a lock that all workers share. On Cloudflare use `cloudflareD1Sessions` (next section). Elsewhere, configure `requestLock(name, operation)` with a distributed lock and use a strongly consistent store. Cloudflare KV is eventually consistent: a lock around it does not help, because the next worker can still read the old tokens. State storage must support timely, single-use callback consumption; KV is fine for that.
 
