@@ -15,6 +15,7 @@ import { createApi, type LoginInput, type PermissionInput } from './api.js';
 import type { ResolvedConfig } from './config.js';
 import { clientRequestLock } from './lock.js';
 import { oauthErrorCode } from './error-code.js';
+import { createDelegated } from './delegated.js';
 
 async function readInput(request: Request): Promise<Record<string, unknown>> {
 	if (request.headers.get('content-type')?.includes('application/json')) {
@@ -166,7 +167,35 @@ export function createHandlers(config: ResolvedConfig) {
 		crossOrigin(event)
 			? json({ error: 'cross_origin_request' }, { status: 403 })
 			: json(await api.logout());
-	return { metadata, jwks, callback, login, permissions, logout };
+
+	const delegated = createDelegated(config);
+	const delegatedMetadata: RequestHandler = async () => {
+		if (!config.delegated) return json({ error: 'not_found' }, { status: 404 });
+		try {
+			return json(delegated.metadata);
+		} catch {
+			return json({ error: 'oauth_client_misconfigured' }, { status: 500 });
+		}
+	};
+	/** Sets no session cookie: the browser stays signed in as the person who started the flow. */
+	const delegatedCallback: RequestHandler = async (event) => {
+		if (!config.delegated) return json({ error: 'not_found' }, { status: 404 });
+		const result = await delegated.finish(event.url.searchParams);
+		const returnTo = safeReturnTo(result.returnTo) ?? '/';
+		if (result.ok) redirect(303, returnTo);
+		const destination = new URL(returnTo, 'https://return.invalid');
+		destination.searchParams.set('delegated_error', result.reason);
+		if (result.code) destination.searchParams.set('error_code', result.code);
+		else destination.searchParams.delete('error_code');
+		redirect(
+			303,
+			safeReturnTo(destination.pathname + destination.search + destination.hash) ??
+				`/?delegated_error=${result.reason}`
+		);
+	};
+	return {
+		metadata, jwks, callback, login, permissions, logout, delegatedMetadata, delegatedCallback
+	};
 }
 
 export type Handlers = ReturnType<typeof createHandlers>;

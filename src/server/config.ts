@@ -9,7 +9,14 @@ import { building, dev } from '$app/env';
 import { normalizeScope, validateScope } from '../permissions/index.js';
 import { localRequestLock, type RequestLock } from './lock.js';
 import type { GrantLifetimesOption } from './grant.js';
-import { createActorResolver, networkFetch, type IdentityOptions } from '../network/index.js';
+import {
+	createActorResolver,
+	networkFetch,
+	type AtprotoNetwork,
+	type IdentityOptions
+} from '../network/index.js';
+import { memory } from './stores/memory.js';
+import type { DelegatedGrant, DelegatedDecision } from './delegated.js';
 
 export type SessionsStore = Store<Did, StoredSession>;
 export type StatesStore = Store<string, StoredState>;
@@ -19,7 +26,15 @@ export type StatesStore = Store<string, StoredState>;
 // type parameters are specified; we accept any compatible store and cast
 // internally when handing off to atcute's strict `OAuthClientStores`.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-export type AnyStore = Store<string, any>;
+export type AnyStore = Store<string, any> & Partial<KeyListing>;
+
+/**
+ * What a store needs besides `Store` so that delegated sessions can be listed: every key that
+ * starts with `prefix`. The stores shipped with this package have it.
+ */
+export interface KeyListing {
+	keys(prefix: string): Promise<string[]>;
+}
 
 /**
  * A store value, a factory returning a store, or a factory returning
@@ -28,6 +43,76 @@ export type AnyStore = Store<string, any>;
  * back to memory.
  */
 type StoreOrFactory<S> = S | (() => S | undefined | null);
+
+/**
+ * A second OAuth client beside the main one, for sessions on accounts a signed-in person was
+ * approved for (a group, a shared account). It has its own client_id, client metadata and
+ * callback, and shares the main client's key and JWKS, origin, request lock and, unless
+ * `network` is set, network settings. See `atproto.delegated`.
+ */
+export interface DelegatedConfig {
+	/** Every scope this client may request. Must include `atproto`. `start({ scope })` narrows it. */
+	scope: string | readonly string[];
+
+	/** Path of this client's metadata, which is its client_id. Default `/oauth/delegated/client-metadata.json`. */
+	metadataPath?: string;
+
+	/** Path the authorization server returns to. Default `/oauth/delegated/callback`. */
+	redirectPath?: string;
+
+	/** Shown by the authorization server when it asks for approval. Absolute URLs. */
+	metadata?: {
+		client_name?: string;
+		client_uri?: string;
+		logo_uri?: string;
+		policy_uri?: string;
+		tos_uri?: string;
+	};
+
+	/**
+	 * Where delegated sessions are kept, under keys `delegated:<owner DID>/<account DID>`.
+	 * Default: the main `sessions` store. Pass a store with a TTL (`cloudflareKV(name, { ttl })`)
+	 * or a D1 table of its own to keep them apart or to have them removed when they expire.
+	 */
+	sessions?: StoreOrFactory<AnyStore>;
+
+	/**
+	 * Seconds a delegated session stays usable after it was stored or last refreshed. Default 90
+	 * days, the time the reference PDS keeps an unused refresh token of a confidential client.
+	 */
+	sessionTtl?: number;
+
+	/** Network profile for this client's requests, instead of the main client's settings. */
+	network?: AtprotoNetwork;
+
+	/**
+	 * `false`: `handle` does not serve `redirectPath`; your own route there calls
+	 * `atproto.delegated.finish()`. Default `true`: `handle` finishes the flow and redirects to
+	 * the flow's `returnTo`.
+	 */
+	mountCallback?: boolean;
+
+	/**
+	 * Decides whether a new grant is kept. Runs after the code was exchanged and before anything
+	 * is stored. Return `true` to keep it. On `false` or `{ reject }` the grant is revoked,
+	 * nothing is stored, and a session the owner already holds for that account stays as it is.
+	 * If it throws, the grant is revoked and the error is rethrown.
+	 */
+	accept?: (grant: DelegatedGrant) => DelegatedDecision | Promise<DelegatedDecision>;
+}
+
+export interface ResolvedDelegated {
+	metadataPath: string;
+	redirectPath: string;
+	scope: string[];
+	metadata: Record<string, string>;
+	sessionTtlMs: number;
+	identity: IdentityOptions;
+	fetch: typeof globalThis.fetch | undefined;
+	mountCallback: boolean;
+	accept: DelegatedConfig['accept'];
+	resolveSessions: () => AnyStore;
+}
 
 export interface AtprotoAuthConfig extends IdentityOptions {
 	/**
@@ -118,6 +203,9 @@ export interface AtprotoAuthConfig extends IdentityOptions {
 	 * Servers do not publish them; the default is what the reference PDS applies.
 	 */
 	grantLifetimes?: GrantLifetimesOption;
+
+	/** A second client for sessions on other accounts a signed-in person was approved for. */
+	delegated?: DelegatedConfig;
 }
 
 export interface ResolvedConfig {
@@ -143,6 +231,7 @@ export interface ResolvedConfig {
 	resolveStates: () => AnyStore;
 	requestLock: RequestLock;
 	grantLifetimes: GrantLifetimesOption | undefined;
+	delegated: ResolvedDelegated | undefined;
 }
 
 const DEFAULT_DOH = 'https://mozilla.cloudflare-dns.com/dns-query';
@@ -156,6 +245,9 @@ const DEFAULT_MAX_AGE = 60 * 60 * 24 * 180;
 const DEV_COOKIE_SECRET = 'dev-cookie-secret-not-for-production';
 const DEFAULT_STATE_TTL_MS = 10 * 60 * 1000;
 const DEFAULT_SCOPE = 'atproto';
+const DEFAULT_DELEGATED_METADATA_PATH = '/oauth/delegated/client-metadata.json';
+const DEFAULT_DELEGATED_REDIRECT = '/oauth/delegated/callback';
+const DEFAULT_DELEGATED_TTL = 60 * 60 * 24 * 90;
 
 function asFactory<S extends AnyStore>(
 	s: StoreOrFactory<S>,
@@ -198,7 +290,7 @@ export function resolveConfig(c: AtprotoAuthConfig): ResolvedConfig {
 		cookieSecret = DEV_COOKIE_SECRET;
 	}
 
-	const memSessions = new MemoryStore<string, unknown>();
+	const memSessions = memory<string, unknown>();
 	const memStates = new MemoryStore<string, unknown>({ ttl: DEFAULT_STATE_TTL_MS });
 
 	const sessions = c.sessions ?? memSessions;
@@ -207,17 +299,58 @@ export function resolveConfig(c: AtprotoAuthConfig): ResolvedConfig {
 	const scope = normalizeScope(c.scope ?? DEFAULT_SCOPE);
 	validateScope(scope, scope);
 
-	return {
-		origin: c.origin || undefined,
-		cookieSecret,
-		clientAssertionKey: c.clientAssertionKey || undefined,
-		signupPDS: c.signupPDS || undefined,
+	const paths = {
 		redirectPath: c.redirectPath ?? DEFAULT_REDIRECT,
 		metadataPath: c.metadataPath ?? DEFAULT_METADATA_PATH,
 		jwksPath: c.jwksPath ?? DEFAULT_JWKS_PATH,
 		loginPath: c.loginPath ?? DEFAULT_LOGIN_PATH,
 		logoutPath: c.logoutPath ?? DEFAULT_LOGOUT_PATH,
-		permissionsPath: c.permissionsPath ?? '/oauth/permissions',
+		permissionsPath: c.permissionsPath ?? '/oauth/permissions'
+	};
+	const resolveSessions = asFactory(sessions, memSessions, 'sessions');
+
+	let delegated: ResolvedDelegated | undefined;
+	if (c.delegated) {
+		const d = c.delegated;
+		const delegatedScope = normalizeScope(d.scope);
+		validateScope(delegatedScope, delegatedScope);
+		const metadataPath = d.metadataPath ?? DEFAULT_DELEGATED_METADATA_PATH;
+		const redirectPath = d.redirectPath ?? DEFAULT_DELEGATED_REDIRECT;
+		// The same path would make it the same client, or let one callback receive the other's.
+		if (metadataPath === redirectPath || [metadataPath, redirectPath].some((path) =>
+			!path.startsWith('/') || Object.values(paths).includes(path)))
+			throw new TypeError('atproto-oauth: delegated paths must differ from every other OAuth path');
+		const ttl = d.sessionTtl ?? DEFAULT_DELEGATED_TTL;
+		if (!Number.isFinite(ttl) || ttl <= 0)
+			throw new TypeError('atproto-oauth: delegated.sessionTtl must be a positive number of seconds');
+		const own: IdentityOptions | undefined = d.network ? { network: d.network } : undefined;
+		if (own) createActorResolver(own);
+		delegated = {
+			metadataPath,
+			redirectPath,
+			scope: delegatedScope,
+			metadata: Object.fromEntries(
+				Object.entries(d.metadata ?? {}).filter(
+					(entry): entry is [string, string] => typeof entry[1] === 'string' && !!entry[1]
+				)
+			),
+			sessionTtlMs: ttl * 1000,
+			identity: own ?? identity,
+			fetch: own ? networkFetch(own) : fetchThis,
+			mountCallback: d.mountCallback ?? true,
+			accept: d.accept,
+			resolveSessions: d.sessions
+				? asFactory(d.sessions, memSessions, 'sessions')
+				: resolveSessions
+		};
+	}
+
+	return {
+		origin: c.origin || undefined,
+		cookieSecret,
+		clientAssertionKey: c.clientAssertionKey || undefined,
+		signupPDS: c.signupPDS || undefined,
+		...paths,
 		doh: c.doh ?? DEFAULT_DOH,
 		identity,
 		fetch: fetchThis,
@@ -226,9 +359,10 @@ export function resolveConfig(c: AtprotoAuthConfig): ResolvedConfig {
 		cookieMaxAge: c.cookieMaxAge ?? DEFAULT_MAX_AGE,
 		scope,
 		scopeString: scope.join(' '),
-		resolveSessions: asFactory(sessions, memSessions, 'sessions'),
+		resolveSessions,
 		resolveStates: asFactory(states, memStates, 'states'),
 		requestLock: c.requestLock ?? localRequestLock,
-		grantLifetimes: c.grantLifetimes
+		grantLifetimes: c.grantLifetimes,
+		delegated
 	};
 }
