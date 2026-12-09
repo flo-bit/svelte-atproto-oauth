@@ -78,13 +78,13 @@
 		"prepublishOnly": "pnpm build"
 	},
 	"dependencies": {
-		"@atcute/atproto": "^4.0.4",
-		"@atcute/bluesky": "^4.0.23",
-		"@atcute/client": "^5.1.2",
-		"@atcute/identity-resolver": "^2.0.2",
-		"@atcute/lexicons": "^2.1.1",
-		"@atcute/oauth-browser-client": "^5.1.0",
-		"@atcute/oauth-node-client": "^2.0.1",
+		"@atcute/atproto": "^5.0.0",
+		"@atcute/bluesky": "^5.0.1",
+		"@atcute/client": "^6.0.0",
+		"@atcute/identity-resolver": "^3.0.0",
+		"@atcute/lexicons": "^3.0.0",
+		"@atcute/oauth-browser-client": "^6.0.0",
+		"@atcute/oauth-node-client": "^3.0.0",
 		"@atcute/tid": "^1.1.4"
 	},
 	"peerDependencies": {

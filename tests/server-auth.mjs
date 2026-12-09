@@ -458,9 +458,15 @@ test('POST endpoints restore locals first, accept scope overrides, and reject ma
 test('logout deletes session, request history, and cookies', async () => {
 	const ctx = await setup();
 	await login(ctx);
+	const { refresh_token } = structuredClone(ctx.sessions.data.get(DID).tokenSet);
 	await ctx.auth.api.logout();
 	assert.equal(ctx.sessions.data.has(DID), false);
 	assert.equal(ctx.t.event.cookies.get('did'), undefined);
+	// The whole grant is revoked, by its refresh token (@atcute/oauth-node-client >= 2.1).
+	assert.deepEqual(
+		ctx.t.requests.filter((r) => r.path === '/revoke').map((r) => r.body.get('token')),
+		[refresh_token]
+	);
 });
 test('adapter decorator delegates clear and rejects missing identity grants', async () => {
 	const store = memoryStore();
@@ -600,7 +606,7 @@ test('an upgrade awaiting token exchange cannot recreate a session after logout'
 	assert.equal(ctx.t.event.cookies.get('did'), undefined);
 	assert.deepEqual(cookieWrites, [], 'rejected callback must not issue a fresh login cookie');
 	assert.ok(ctx.t.requests.filter((r) => r.path === '/revoke' &&
-		r.body.get('token')?.startsWith('TEST-ONLY-access-')).length >= 2,
+		r.body.get('token')?.startsWith('TEST-ONLY-')).length >= 2,
 		'both the old login and rejected callback token must be revoked');
 });
 

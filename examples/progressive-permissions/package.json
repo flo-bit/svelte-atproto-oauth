@@ -9,8 +9,9 @@
   },
   "dependencies": {
     "@svelte-atproto/oauth": "file:../..",
-    "@atcute/atproto": "^4.0.4",
-    "@atcute/client": "^5.1.2",
+    "@atcute/atproto": "^5.0.0",
+    "@atcute/client": "^6.0.0",
+    "@atcute/lexicons": "^3.0.0",
     "svelte": "^5.57.2"
   },
   "devDependencies": {

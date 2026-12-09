@@ -1,5 +1,5 @@
 import '@atcute/atproto';
-import { parseResourceUri, type Did, type Handle } from '@atcute/lexicons';
+import { parsePublicResourceUri, type Did, type Handle } from '@atcute/lexicons';
 import { isDid } from '@atcute/lexicons/syntax';
 import {
 	createActorResolver, createDidDocumentResolver, createHandleResolver,
@@ -246,11 +246,11 @@ export async function loadMiniDoc(
 /**
  * Parse an AT URI (`at://did:plc:xyz/app.bsky.feed.post/abc`) into
  * `{ repo, collection, rkey, fragment }`. Returns `undefined` if not a
- * valid AT URI.
+ * valid public `at://` URI (`at:space/` URIs return `undefined` too).
  */
 export function parseUri(uri: string) {
 	try {
-		return parseResourceUri(uri);
+		return parsePublicResourceUri(uri);
 	} catch {
 		return undefined;
 	}
