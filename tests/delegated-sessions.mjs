@@ -69,6 +69,8 @@ async function link(ctx, options) {
 const exchanges = (ctx) =>
 	ctx.t.requests.filter((r) => r.path === '/token' && r.body.get('grant_type') === 'authorization_code').length;
 const revoked = (ctx) => ctx.t.requests.filter((r) => r.path === '/revoke').map((r) => r.body.get('token'));
+// The SDK revokes a grant by its refresh token (its access token when it has none).
+const grantToken = (record) => record.tokenSet.refresh_token ?? record.tokenSet.access_token;
 const stored = (ctx) => [...ctx.sessions.data.keys()].filter((k) => k.startsWith('delegated:'));
 
 test('delegated sessions need the config, a signed-in person and a scope the client declares', async () => {
@@ -271,7 +273,7 @@ test('a sign-in that was replaced or signed out does not count as the person', a
 	// Signing out ends the person's own session only: the delegated one is neither removed
 	// nor revoked.
 	assert.deepEqual(ctx.sessions.data.get(key(ALICE)), record);
-	assert.ok(!revoked(ctx).includes(record.tokenSet.access_token));
+	assert.ok(!revoked(ctx).includes(grantToken(record)));
 	ctx.t.event = stale;
 	assert.equal(await ctx.auth.delegated.restore(GROUP), null);
 	assert.deepEqual(await ctx.auth.delegated.list(), []);
@@ -283,7 +285,7 @@ test('a sign-in that was replaced or signed out does not count as the person', a
 	// To drop them with the sign-out: list and revoke first.
 	for (const account of await ctx.auth.delegated.list()) await ctx.auth.delegated.revoke(account);
 	await ctx.auth.api.logout();
-	assert.ok(revoked(ctx).includes(record.tokenSet.access_token));
+	assert.ok(revoked(ctx).includes(grantToken(record)));
 	await signIn(ctx, ALICE, event());
 	assert.deepEqual(await ctx.auth.delegated.list(), []);
 });
@@ -348,7 +350,7 @@ test('accept sees the grant before it is stored; a rejection revokes it and keep
 	});
 	const newToken = ctx.t.requests.findLast((r) => r.path === '/revoke').body.get('token');
 	assert.equal(revoked(ctx).length, 1);
-	assert.notEqual(newToken, kept.tokenSet.access_token, 'only the new grant is revoked');
+	assert.notEqual(newToken, grantToken(kept), 'only the new grant is revoked');
 	assert.deepEqual(ctx.sessions.data.get(key(ALICE)), kept);
 
 	decide = () => false;
@@ -370,7 +372,7 @@ test('a new approval replaces the stored session and revokes the grant it replac
 	await link(ctx);
 	const current = ctx.sessions.data.get(key(ALICE));
 	assert.notEqual(current.tokenSet.access_token, old.tokenSet.access_token);
-	assert.deepEqual(revoked(ctx), [old.tokenSet.access_token]);
+	assert.deepEqual(revoked(ctx), [grantToken(old)]);
 	// What a client learned about a server is kept between calls, not asked again each time.
 	const caches = globalThis.authTest.oauthOptions.stores;
 	await ctx.auth.delegated.restore(GROUP);
@@ -428,7 +430,7 @@ test('a session that could not be stored is revoked, and what was there stays', 
 	}
 	assert.ok(warned.length > 0 && !warned.join(' ').includes('TEST-ONLY-secret'), 'logs no error text');
 	assert.equal(revoked(ctx).length, 1);
-	assert.notEqual(revoked(ctx)[0], kept.tokenSet.access_token);
+	assert.notEqual(revoked(ctx)[0], grantToken(kept));
 	assert.deepEqual(own.data.get(key(ALICE)), kept);
 	assert.equal((await ctx.auth.delegated.restore(GROUP)).did, GROUP);
 });
@@ -447,7 +449,7 @@ test('revoke removes the session here even when the authorization server cannot 
 	const ctx = await setup();
 	await signIn(ctx, ALICE);
 	await link(ctx);
-	const token = ctx.sessions.data.get(key(ALICE)).tokenSet.access_token;
+	const token = grantToken(ctx.sessions.data.get(key(ALICE)));
 	await ctx.auth.delegated.revoke(GROUP);
 	assert.deepEqual(revoked(ctx), [token]);
 	assert.deepEqual(await ctx.auth.delegated.list(), []);

@@ -758,9 +758,10 @@ test('logout serializes with an upgrade commit already holding the session lock'
 	await logout;
 	assert.equal(ctx.sessions.data.has(DID), false, 'the upgraded session did not survive the logout');
 	assert.equal(browser.cookies.get('did'), undefined);
-	// The grant from before the upgrade is a separate one at the server, and stays until it expires.
-	assert.deepEqual([...ctx.pds.stats.revokeRequests].length, 1);
-	assert.equal(ctx.pds.current().scope, 'atproto', 'the upgraded grant was the one revoked');
+	// The grant from before the upgrade is a separate one at the server: the SDK revokes it once
+	// the upgrade is stored, and logout revokes the upgraded one.
+	assert.equal(ctx.pds.stats.revokeRequests.length, 2);
+	assert.equal(ctx.pds.alive(DID), false, 'neither grant is left live');
 });
 
 test('a login completes while that account’s session is locked by a refresh', async () => {
