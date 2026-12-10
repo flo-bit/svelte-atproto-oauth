@@ -688,16 +688,58 @@ test('failed remote revocation still deletes the session and invalidates upgrade
 	await ctx.auth.api.requestPermissions({ scope: POST });
 	const stateId = [...ctx.states.data.keys()].at(-1);
 	const transport = ctx.t.fetch;
+	let revokes = 0;
 	ctx.t.fetch = async (url, options) => {
 		const request = url instanceof Request ? url : new Request(url, options);
-		if (new URL(request.url).pathname === '/revoke')
+		if (new URL(request.url).pathname === '/revoke') {
+			revokes++;
 			throw new Error('SCRIPTED NETWORK OUTAGE');
+		}
 		return transport(url, options);
 	};
-	await ctx.auth.api.logout();
+	// The SDK swallows a failed /revoke itself, so logout reports nothing.
+	const warn = console.warn, messages = [];
+	console.warn = (...args) => messages.push(args.join(' '));
+	try {
+		await ctx.auth.api.logout();
+	} finally {
+		console.warn = warn;
+	}
+	assert.equal(revokes, 1, 'the revocation was attempted and failed');
+	assert.deepEqual(messages, []);
 	assert.equal(ctx.sessions.data.has(DID), false);
 	ctx.t.fetch = transport;
 	assert.equal(await callback(ctx, `atproto ${POST}`, { stateId }), '/?error=auth_failed');
+});
+
+test('revocation that cannot reach the server is reported, and the session is still deleted', async () => {
+	const ctx = await setup();
+	await login(ctx);
+	// A cold auth instance (another isolate) has no cached server metadata, so the outage stops
+	// the revocation before any request: the SDK throws and api.logout reports it.
+	const cold = createAtprotoAuth(ctx.config);
+	const transport = ctx.t.fetch;
+	let lookups = 0;
+	ctx.t.fetch = async (url, options) => {
+		const request = url instanceof Request ? url : new Request(url, options);
+		if (new URL(request.url).pathname === '/.well-known/oauth-authorization-server') {
+			lookups++;
+			throw new Error('SCRIPTED NETWORK OUTAGE');
+		}
+		return transport(url, options);
+	};
+	const warn = console.warn, messages = [];
+	console.warn = (...args) => messages.push(args.join(' '));
+	try {
+		assert.deepEqual(await cold.api.logout(), { ok: true });
+	} finally {
+		console.warn = warn;
+		ctx.t.fetch = transport;
+	}
+	assert.ok(lookups > 0);
+	assert.deepEqual(messages, ['atproto-oauth: session revocation failed']);
+	assert.equal(ctx.t.requests.some((r) => r.path === '/revoke'), false);
+	assert.equal(ctx.sessions.data.has(DID), false);
 });
 
 test('login generation survives upgrades and refreshes; missing generations require re-login', async () => {

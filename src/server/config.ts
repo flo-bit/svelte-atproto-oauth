@@ -110,6 +110,8 @@ export interface ResolvedDelegated {
 	fetch: typeof globalThis.fetch | undefined;
 	accept: DelegatedConfig['accept'];
 	resolveSessions: () => AnyStore;
+	/** The main client's caches on the same network; its own on a network of its own. */
+	discovery: Discovery;
 }
 
 export interface AtprotoAuthConfig extends IdentityOptions {
@@ -308,6 +310,7 @@ export function resolveConfig(c: AtprotoAuthConfig): ResolvedConfig {
 		permissionsPath: c.permissionsPath ?? '/oauth/permissions'
 	};
 	const resolveSessions = asFactory(sessions, memSessions, 'sessions');
+	const discovery = discoveryCaches();
 
 	let delegated: ResolvedDelegated | undefined;
 	if (c.delegated) {
@@ -340,7 +343,9 @@ export function resolveConfig(c: AtprotoAuthConfig): ResolvedConfig {
 			accept: d.accept,
 			resolveSessions: d.sessions
 				? asFactory(d.sessions, memSessions, 'sessions')
-				: resolveSessions
+				: resolveSessions,
+			// Another network is other servers; its metadata and nonces are never mixed in.
+			discovery: d.network && d.network !== c.network ? discoveryCaches() : discovery
 		};
 	}
 
@@ -363,6 +368,6 @@ export function resolveConfig(c: AtprotoAuthConfig): ResolvedConfig {
 		requestLock: c.requestLock ?? localRequestLock,
 		grantLifetimes: c.grantLifetimes,
 		delegated,
-		discovery: discoveryCaches()
+		discovery
 	};
 }
