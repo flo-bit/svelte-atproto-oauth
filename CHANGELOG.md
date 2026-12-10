@@ -1,5 +1,11 @@
 # @svelte-atproto/oauth
 
+## 0.8.1
+
+### Patch Changes
+
+- 7e5af23: Server metadata and DPoP nonces are now kept per `createAtprotoAuth` instance instead of per request. A signed-in request no longer fetches the authorization server's metadata again, and its first request to the person's PDS is no longer refused once for a missing DPoP nonce. Only public server metadata (2 minutes) and nonces (1 minute) are kept, up to 500 servers each; sessions, keys and tokens are not.
+
 ## 0.8.0
 
 ### Minor Changes
