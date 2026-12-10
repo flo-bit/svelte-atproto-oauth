@@ -17,6 +17,7 @@ import {
 } from '../network/index.js';
 import { memory } from './stores/memory.js';
 import type { DelegatedGrant, DelegatedDecision } from './delegated.js';
+import { discoveryCaches, type Discovery } from './discovery.js';
 
 export type SessionsStore = Store<Did, StoredSession>;
 export type StatesStore = Store<string, StoredState>;
@@ -109,6 +110,8 @@ export interface ResolvedDelegated {
 	fetch: typeof globalThis.fetch | undefined;
 	accept: DelegatedConfig['accept'];
 	resolveSessions: () => AnyStore;
+	/** The main client's caches on the same network; its own on a network of its own. */
+	discovery: Discovery;
 }
 
 export interface AtprotoAuthConfig extends IdentityOptions {
@@ -229,6 +232,8 @@ export interface ResolvedConfig {
 	requestLock: RequestLock;
 	grantLifetimes: GrantLifetimesOption | undefined;
 	delegated: ResolvedDelegated | undefined;
+	/** Server metadata and DPoP nonces, shared by every client of this auth instance. */
+	discovery: Discovery;
 }
 
 const DEFAULT_DOH = 'https://mozilla.cloudflare-dns.com/dns-query';
@@ -305,6 +310,7 @@ export function resolveConfig(c: AtprotoAuthConfig): ResolvedConfig {
 		permissionsPath: c.permissionsPath ?? '/oauth/permissions'
 	};
 	const resolveSessions = asFactory(sessions, memSessions, 'sessions');
+	const discovery = discoveryCaches();
 
 	let delegated: ResolvedDelegated | undefined;
 	if (c.delegated) {
@@ -337,7 +343,9 @@ export function resolveConfig(c: AtprotoAuthConfig): ResolvedConfig {
 			accept: d.accept,
 			resolveSessions: d.sessions
 				? asFactory(d.sessions, memSessions, 'sessions')
-				: resolveSessions
+				: resolveSessions,
+			// Another network is other servers; its metadata and nonces are never mixed in.
+			discovery: d.network && d.network !== c.network ? discoveryCaches() : discovery
 		};
 	}
 
@@ -359,6 +367,7 @@ export function resolveConfig(c: AtprotoAuthConfig): ResolvedConfig {
 		resolveStates: asFactory(states, memStates, 'states'),
 		requestLock: c.requestLock ?? localRequestLock,
 		grantLifetimes: c.grantLifetimes,
-		delegated
+		delegated,
+		discovery
 	};
 }

@@ -145,6 +145,7 @@ export function createOAuthClient(
 				config.fetch
 			);
 	return buildOAuthClient(config, config, wiring, {
-		states: config.resolveStates() as OAuthClientStores['states']
+		states: config.resolveStates() as OAuthClientStores['states'],
+		...config.discovery
 	});
 }

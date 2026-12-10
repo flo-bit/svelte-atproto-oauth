@@ -18,7 +18,8 @@ export class OAuthClient extends RealOAuthClient {
 		globalThis.authTest.oauthOptions = options;
 		super({
 			...options,
-			stores: { ...options.stores, asMetadata: cache(), prMetadata: cache(), dpopNonces: cache() },
+			// The library passes the caches of its auth instance; keep those so tests see what an app sees.
+			stores: { asMetadata: cache(), prMetadata: cache(), dpopNonces: cache(), ...options.stores },
 			fetch: options.fetch ?? ((...args) => globalThis.authTest.fetch(...args)),
 			actorResolver: globalThis.authTest.useConfiguredResolver ? options.actorResolver : {
 				resolve: async (identifier) => ({
