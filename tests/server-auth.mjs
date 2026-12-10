@@ -690,7 +690,7 @@ test('failed remote revocation still deletes the session and invalidates upgrade
 	const transport = ctx.t.fetch;
 	ctx.t.fetch = async (url, options) => {
 		const request = url instanceof Request ? url : new Request(url, options);
-		if (new URL(request.url).pathname === '/.well-known/oauth-authorization-server')
+		if (new URL(request.url).pathname === '/revoke')
 			throw new Error('SCRIPTED NETWORK OUTAGE');
 		return transport(url, options);
 	};

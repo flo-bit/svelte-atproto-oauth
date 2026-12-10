@@ -885,6 +885,8 @@ test('logout succeeds when only the revocation fails, and says which part failed
 	const transport = ctx.t.fetch;
 	ctx.t.fetch = async (url, options) => {
 		const request = url instanceof Request ? url : new Request(url, options);
+		// The SDK ignores a failed /revoke; only a failed metadata lookup reaches us. Instance b has
+		// not looked it up yet (metadata is cached per auth instance).
 		if (new URL(request.url).pathname === '/.well-known/oauth-authorization-server') throw new Error('SCRIPTED NETWORK OUTAGE');
 		return transport(request);
 	};

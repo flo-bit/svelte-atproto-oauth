@@ -15,8 +15,7 @@ import {
 	type OAuthSession,
 	type Store,
 	type StoredSession,
-	type StoredState,
-	MemoryStore
+	type StoredState
 } from '@atcute/oauth-node-client';
 import { normalizeScope, safeReturnTo, validateScope, type Scope } from '../permissions/index.js';
 import type { SessionWithHistory } from './authorization.js';
@@ -32,6 +31,7 @@ import {
 import { referenceGrantLifetimes } from './grant.js';
 import { delegatedRequestLock } from './lock.js';
 import { buildOAuthClient, wireSessions } from './oauth.js';
+import { discoveryCaches } from './discovery.js';
 import { boundSession, pinnedStore, readSessionCookie } from './session-cookie.js';
 import {
 	SESSION_COORDINATOR,
@@ -304,10 +304,10 @@ export function createDelegated(config: ResolvedConfig) {
 	}
 
 	// A client is built per call. What it learns about servers (public metadata, DPoP nonces) is
-	// kept for this auth instance, so a restore does not ask the authorization server each time.
-	// Entries expire when read; no timers.
-	const cache = () => new MemoryStore<string, never>({ maxSize: 100, ttl: 60_000 });
-	const discovery = { asMetadata: cache(), prMetadata: cache(), dpopNonces: cache() };
+	// kept for this auth instance: shared with the main client when both use the same network,
+	// else its own.
+	const discovery =
+		config.delegated && config.delegated.fetch !== config.fetch ? discoveryCaches() : config.discovery;
 
 	function build(
 		d: ResolvedDelegated,

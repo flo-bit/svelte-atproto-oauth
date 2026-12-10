@@ -17,6 +17,7 @@ import {
 } from '../network/index.js';
 import { memory } from './stores/memory.js';
 import type { DelegatedGrant, DelegatedDecision } from './delegated.js';
+import { discoveryCaches, type Discovery } from './discovery.js';
 
 export type SessionsStore = Store<Did, StoredSession>;
 export type StatesStore = Store<string, StoredState>;
@@ -229,6 +230,8 @@ export interface ResolvedConfig {
 	requestLock: RequestLock;
 	grantLifetimes: GrantLifetimesOption | undefined;
 	delegated: ResolvedDelegated | undefined;
+	/** Server metadata and DPoP nonces, shared by every client of this auth instance. */
+	discovery: Discovery;
 }
 
 const DEFAULT_DOH = 'https://mozilla.cloudflare-dns.com/dns-query';
@@ -359,6 +362,7 @@ export function resolveConfig(c: AtprotoAuthConfig): ResolvedConfig {
 		resolveStates: asFactory(states, memStates, 'states'),
 		requestLock: c.requestLock ?? localRequestLock,
 		grantLifetimes: c.grantLifetimes,
-		delegated
+		delegated,
+		discovery: discoveryCaches()
 	};
 }
