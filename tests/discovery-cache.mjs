@@ -2,11 +2,13 @@ import './support/register.mjs';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { nodeRuntime, memoryStore, event, DID, OTHER_DID } from './support/runtime.mjs';
+import { fakeD1 } from './support/d1.mjs';
 import { pdsRules } from './support/pds-rules.mjs';
 
 const { createAtprotoAuth } = await import('../src/server/index.ts');
 const { resolveConfig } = await import('../src/server/config.ts');
 const { createAtprotoNetwork } = await import('../src/network/index.ts');
+const { cloudflareD1IssuerMetadata, d1IssuerMetadataSchema } = await import('../src/server/stores/cloudflare.ts');
 const secret = 'TEST-ONLY-cookie-secret';
 
 /** One auth instance with a signed-in browser; counts metadata fetches. */
@@ -103,6 +105,118 @@ test('two auth instances share neither metadata nor nonces', async () => {
 	const warm = mark(ctx);
 	await request(ctx, { browser, auth: other, did: OTHER_DID });
 	assert.ok(ctx.pds.stats.nonceChallenges > warm.challenges, 'its first PDS request is challenged too');
+});
+
+function database() {
+	const db = fakeD1();
+	db.sqlite.exec(d1IssuerMetadataSchema());
+	return db;
+}
+
+const issuer = 'https://as.example.com';
+const issuerRequests = (ctx) => ctx.fetched.filter((path) => path === '/.well-known/oauth-authorization-server').length;
+const row = (db) => db.sqlite.prepare('SELECT * FROM oauth_issuer_metadata').get();
+
+async function shared() {
+	const db = database();
+	const config = {
+		cookieSecret: secret, sessions: memoryStore(),
+		issuerMetadataCache: cloudflareD1IssuerMetadata(db, { namespace: 'one' })
+	};
+	const ctx = await setup(config);
+	return { db, config, ctx, cold: () => createAtprotoAuth(config) };
+}
+
+test('a cold signed-in request shares only public issuer metadata; force still hits the network', async () => {
+	const { db, config, ctx, cold } = await shared();
+	const before = issuerRequests(ctx);
+	assert.ok(before > 0);
+	assert.equal(JSON.parse(row(db).metadata).issuer, issuer);
+	const auth = cold();
+	const challenges = mark(ctx).challenges;
+	await request(ctx, { auth });
+	assert.ok(mark(ctx).challenges > challenges, 'no persisted nonce');
+	const calls = db.queries.length;
+	await request(ctx, { auth });
+	assert.equal(db.queries.length, calls, 'memory front');
+	assert.equal(issuerRequests(ctx), before);
+	await cold().api.restoreSession(DID, { refresh: true });
+	assert.ok(issuerRequests(ctx) > before);
+	await config.sessions.delete(DID);
+	assert.equal(await cold().api.restoreSession(DID), null, 'a cache hit cannot stand in for a login');
+});
+
+test('corrupt, mismatched, invalid, oversized, future and expired entries miss; outages are optional', async () => {
+	const { db, ctx, cold } = await shared();
+	const { metadata } = row(db);
+	const doc = JSON.parse(metadata);
+	for (const [body, time] of [
+		['{'], [JSON.stringify({ ...doc, issuer: issuer + '/' })],
+		[JSON.stringify({ ...doc, token_endpoint: null })], [metadata + ' '.repeat(8192)],
+		[metadata, Date.now() + 60_000], [metadata, Date.now() - 120_000]
+	]) {
+		db.sqlite.prepare('UPDATE oauth_issuer_metadata SET metadata = ?, fetched_at = ?').run(body, time ?? Date.now());
+		const before = issuerRequests(ctx);
+		await request(ctx, { auth: cold() });
+		assert.equal(issuerRequests(ctx), before + 1);
+	}
+	db.intercept = () => { throw new Error('offline'); };
+	const before = issuerRequests(ctx);
+	await request(ctx, { auth: cold() });
+	assert.equal(issuerRequests(ctx), before + 1);
+});
+
+test('the memory front retains the original deadline, and different networks and apps miss', async (t) => {
+	const { db, config } = await shared();
+	const now = row(db).fetched_at;
+	t.mock.timers.enable({ apis: ['Date'], now: now + 119_999 });
+	const cache = resolveConfig(config).discovery.asMetadata;
+	assert.equal((await cache.get(issuer)).issuer, issuer);
+	t.mock.timers.tick(1);
+	assert.equal(await cache.get(issuer), undefined);
+	t.mock.timers.reset();
+	for (const extra of [
+		{ issuerMetadataCache: cloudflareD1IssuerMetadata(db, { namespace: 'two' }) },
+		{ network: createAtprotoNetwork({ namespace: 'another', mode: 'production' }) }
+	]) assert.equal(await resolveConfig({ ...config, ...extra }).discovery.asMetadata.get(issuer), undefined);
+});
+
+test('a late fetch cannot renew old data or replace a newer result', async (t) => {
+	const { db, config } = await shared();
+	const original = JSON.parse(row(db).metadata);
+	const now = Date.now() - 10_000;
+	await config.issuerMetadataCache.clear();
+	t.mock.timers.enable({ apis: ['Date'], now });
+	const slow = resolveConfig(config).discovery.asMetadata;
+	const fast = resolveConfig(config).discovery.asMetadata;
+	assert.equal(await slow.get(issuer), undefined);
+	t.mock.timers.tick(100);
+	assert.equal(await fast.get(issuer), undefined);
+	await fast.set(issuer, { ...original, token_endpoint: issuer + '/new', extra: 'ignored extension' });
+	t.mock.timers.tick(100);
+	await slow.set(issuer, original);
+	const stored = row(db);
+	assert.equal(stored.fetched_at, now + 100);
+	assert.equal(JSON.parse(stored.metadata).token_endpoint, issuer + '/new');
+	assert.equal(JSON.parse(stored.metadata).extra, undefined);
+	await slow.get(issuer);
+	t.mock.timers.tick(120_000);
+	await slow.set(issuer, original);
+	assert.equal(row(db).fetched_at, stored.fetched_at, 'an expired fetch is discarded');
+});
+
+test('D1 bounds rows and bytes and refuses older writers', async () => {
+	const db = database();
+	const cache = cloudflareD1IssuerMetadata(db, { namespace: 'app' });
+	const entry = { metadata: '{}', fetchedAt: Date.now() - 1000 };
+	await cache.set('large', { ...entry, metadata: 'é'.repeat(4097) });
+	await cache.set('k'.repeat(2049), entry);
+	assert.equal(row(db), undefined);
+	for (let i = 0; i <= 500; i++) await cache.set(String(i), { ...entry, fetchedAt: entry.fetchedAt + i });
+	assert.equal(db.sqlite.prepare('SELECT count(*) AS n FROM oauth_issuer_metadata').get().n, 500);
+	assert.equal(await cache.get('0'), undefined);
+	await cache.set('500', { ...entry, metadata: 'older' });
+	assert.equal((await cache.get('500')).metadata, '{}');
 });
 
 test('delegated sessions share the caches on the same network, and not on another', () => {

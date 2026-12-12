@@ -47,6 +47,7 @@ export type {
 	DelegatedSession, DelegatedStartInput
 } from './delegated.js';
 export type { DelegatedConfig, KeyListing } from './config.js';
+export type { IssuerMetadataCache } from './discovery.js';
 export type { RequestLock } from './lock.js';
 export { SessionLockError } from './session-lock.js';
 export { referenceGrantLifetimes } from './grant.js';

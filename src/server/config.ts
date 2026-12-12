@@ -17,7 +17,7 @@ import {
 } from '../network/index.js';
 import { memory } from './stores/memory.js';
 import type { DelegatedGrant, DelegatedDecision } from './delegated.js';
-import { discoveryCaches, type Discovery } from './discovery.js';
+import { discoveryCaches, type Discovery, type IssuerMetadataCache } from './discovery.js';
 
 export type SessionsStore = Store<Did, StoredSession>;
 export type StatesStore = Store<string, StoredState>;
@@ -192,6 +192,9 @@ export interface AtprotoAuthConfig extends IdentityOptions {
 	 */
 	states?: StoreOrFactory<AnyStore>;
 
+	/** Optional shared cache of public OAuth authorization server metadata. Default: memory only. */
+	issuerMetadataCache?: IssuerMetadataCache;
+
 	/** Coordinates refreshes, authorization commits, and logout. Default is process-local.
 	 * Multi-instance deployments need a distributed lock AND a strongly consistent session store.
 	 * A session store with its own lock (`cloudflareD1Sessions`) does not use this for sessions.
@@ -310,7 +313,7 @@ export function resolveConfig(c: AtprotoAuthConfig): ResolvedConfig {
 		permissionsPath: c.permissionsPath ?? '/oauth/permissions'
 	};
 	const resolveSessions = asFactory(sessions, memSessions, 'sessions');
-	const discovery = discoveryCaches();
+	const discovery = discoveryCaches(c.issuerMetadataCache, c.network, c.origin);
 
 	let delegated: ResolvedDelegated | undefined;
 	if (c.delegated) {

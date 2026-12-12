@@ -39,8 +39,8 @@ before(async () => {
 	};
 	mf = new Miniflare({
 		workers: [
-			{ ...common, name: 'a', d1Databases: { OAUTH_DB: 'oauth-db' } },
-			{ ...common, name: 'b', d1Databases: { OAUTH_DB: 'oauth-db' } },
+			{ ...common, name: 'a', d1Databases: { OAUTH_DB: 'oauth-db', APP_DB: 'app-db' } },
+			{ ...common, name: 'b', d1Databases: { OAUTH_DB: 'oauth-db', APP_DB: 'app-db' } },
 			{ ...common, name: 'unbound' },
 			{ name: 'as', compatibilityDate: '2025-12-25', bindings: { DELAY_MS: '150' },
 				modules: [{ type: 'ESModule', path: 'as.js', contents: readFileSync(path.join(out, 'authorization-server.js'), 'utf8') }] }
@@ -73,7 +73,10 @@ test('workerd: failures of setup are named: no table, no binding, a replica sess
 
 test('workerd: two isolates share one consistent session, usable at the PDS', async () => {
 	const seeded = await get(a, `/seed?expiresAt=${Date.now() + 3600_000}`);
-	const [fromA, fromB] = await Promise.all([get(a, '/restore'), get(b, '/restore')]);
+	const fromA = await get(a, '/restore');
+	assert.equal((await stats()).issuerRequests, 1);
+	const fromB = await get(b, '/restore');
+	assert.equal((await stats()).issuerRequests, 1, 'cold isolate uses public metadata from app D1');
 	assert.notEqual(fromA.isolate, fromB.isolate, 'the two Workers must be separate isolates');
 	assert.equal(seeded.isolate, fromA.isolate);
 	assert.ok(fromA.session.access, JSON.stringify(fromA));
@@ -93,6 +96,7 @@ test('workerd: concurrent refresh from two isolates sends one token request', as
 	]);
 	const s = await stats();
 	assert.equal(s.tokenRequests, 1);
+	assert.equal(s.issuerRequests, 1, 'expiry refresh verifies issuer over the network');
 	assert.equal(s.refreshes, 1);
 	assert.equal(s.replays, 0);
 	assert.ok(s.nonceChallenges >= 1, 'the token request was first refused for its nonce and repeated');
@@ -108,6 +112,7 @@ test('workerd: forced refreshes from both isolates rotate in turn and never repl
 	await Promise.all([get(a, '/restore?force'), get(b, '/restore?force'), get(b, '/restore?force')]);
 	const s = await stats();
 	assert.equal(s.tokenRequests, 3);
+	assert.ok(s.issuerRequests >= 6, 'forced refresh verifies issuer and bypasses cache on restore');
 	assert.equal(s.refreshes, 3);
 	assert.equal(s.replays, 0);
 	assert.equal((await get(a, '/restore')).session.refresh, s.current);

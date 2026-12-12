@@ -20,23 +20,28 @@ const metadata = {
 	client_id_metadata_document_supported: true
 };
 let model = pdsModel();
+let issuerRequests = 0;
 
 export default {
 	async fetch(request, env) {
 		const { hostname, pathname } = new URL(request.url);
 		if (pathname === '/.well-known/oauth-protected-resource')
 			return Response.json({ resource: 'https://pds.example.com', authorization_servers: [metadata.issuer], bearer_methods_supported: ['header'] });
-		if (pathname === '/.well-known/oauth-authorization-server') return Response.json(metadata);
+		if (pathname === '/.well-known/oauth-authorization-server') {
+			issuerRequests++;
+			return Response.json(metadata);
+		}
 		if (pathname === '/test/grant') {
 			// A new grant bound to the given public key; counters start over.
 			model = pdsModel();
+			issuerRequests = 0;
 			const grant = model.create({ did: DID, jwk: await request.json() });
 			return Response.json({ access_token: grant.access, refresh_token: grant.refresh });
 		}
 		if (pathname === '/test/stats') {
 			const { stats } = model;
 			return Response.json({
-				...stats, tokenRequests: stats.tokenRequests.length, revokeRequests: stats.revokeRequests.length,
+				...stats, issuerRequests, tokenRequests: stats.tokenRequests.length, revokeRequests: stats.revokeRequests.length,
 				alive: model.alive(DID), current: model.current(DID)?.refresh
 			});
 		}

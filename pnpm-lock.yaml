@@ -29,6 +29,9 @@ importers:
       '@atcute/oauth-node-client':
         specifier: ^3.0.0
         version: 3.0.0(@atcute/identity-resolver@3.0.0(@atcute/identity@3.0.0(@atcute/lexicons@3.0.0)(typescript@6.0.3))(@atcute/lexicons@3.0.0)(typescript@6.0.3))(@atcute/lexicons@3.0.0)(typescript@6.0.3)
+      '@atcute/oauth-types':
+        specifier: ^1.1.0
+        version: 1.1.0(typescript@6.0.3)
       '@atcute/tid':
         specifier: ^1.1.4
         version: 1.1.4

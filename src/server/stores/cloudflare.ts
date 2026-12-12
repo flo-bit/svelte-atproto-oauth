@@ -1,4 +1,6 @@
 import type { Store } from '@atcute/oauth-node-client';
+import type { IssuerMetadataCache } from '../discovery.js';
+import { d1IssuerMetadata } from './d1-issuer.js';
 import type { CoordinatedSessionStore } from '../session-lock.js';
 import {
 	assertPrimary,
@@ -295,6 +297,27 @@ export function cloudflareKV<K extends string, V>(
 		);
 	}
 	return new CloudflareKVStore<K, V>(arg, opts.ttl);
+}
+
+export { d1IssuerMetadataSchema } from './d1-issuer.js';
+
+/** Optional public issuer cache. Apply d1IssuerMetadataSchema() to the app database first. */
+export function cloudflareD1IssuerMetadata(
+	arg: string | D1DatabaseLike,
+	options: { namespace: string }
+): IssuerMetadataCache {
+	if (typeof arg !== 'string') assertPrimary(arg);
+	return d1IssuerMetadata(async () => {
+		if (typeof arg !== 'string') return arg;
+		let db = lookupD1Sync(arg)?.db;
+		if (!db) {
+			await loadWorkersEnv();
+			db = readBinding(workersEnv, arg, isD1DatabaseLike);
+		}
+		if (!db) throw new CloudflareD1BindingError(arg);
+		assertPrimary(db);
+		return db;
+	}, options.namespace);
 }
 
 export class CloudflareD1BindingError extends Error {

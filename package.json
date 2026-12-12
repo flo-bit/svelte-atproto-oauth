@@ -85,6 +85,7 @@
 		"@atcute/lexicons": "^3.0.0",
 		"@atcute/oauth-browser-client": "^6.0.0",
 		"@atcute/oauth-node-client": "^3.0.0",
+		"@atcute/oauth-types": "^1.1.0",
 		"@atcute/tid": "^1.1.4"
 	},
 	"peerDependencies": {
