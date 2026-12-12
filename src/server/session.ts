@@ -10,10 +10,11 @@ import {
 } from '@atcute/oauth-node-client';
 import { createOAuthClient } from './oauth.js';
 import { getSignedCookie } from './cookie.js';
+import { bindingHash } from './flow-cookie.js';
 import { clearAuthCookies, COOKIE_DID, COOKIE_SCOPE } from './cookies.js';
 import type { ResolvedConfig } from './config.js';
 import { migrateRequestedScope, type SessionWithHistory } from './authorization.js';
-import { boundStore, readSessionCookie } from './session-cookie.js';
+import { boundStore, readSessionCookie, type SessionCookie } from './session-cookie.js';
 import { txStore, withSession } from './session-lock.js';
 
 export interface SessionLocals {
@@ -24,6 +25,32 @@ export interface SessionLocals {
 
 const EMPTY: SessionLocals = { session: null, client: null, did: null };
 
+// Kit can wrap the event for loads. Keep metadata off the shared request locals themselves.
+const logins = new WeakMap<App.Locals, {
+	config: ResolvedConfig;
+	session: OAuthSession;
+	identity: SessionCookie;
+}>();
+
+export function forgetLogin(locals: App.Locals): void {
+	logins.delete(locals);
+}
+
+export async function loginContext(locals: App.Locals, config: ResolvedConfig) {
+	const login = logins.get(locals);
+	if (!login || login.config !== config) return undefined;
+	const { did, sessionId, expiresAt } = login.identity;
+	// Only derive a cache partition when requested. Never return the login ID itself.
+	const input = JSON.stringify(['svelte-atproto/login-context/v1', did, sessionId]);
+	const generation = await bindingHash(input);
+	const current = locals as SessionLocals;
+	if (
+		logins.get(locals) !== login || current.session !== login.session ||
+		current.did !== did || expiresAt <= Date.now()
+	) return undefined;
+	return { generation, expiresAt };
+}
+
 function errorName(e: unknown): string {
 	return e instanceof Error ? e.name : typeof e;
 }
@@ -32,6 +59,7 @@ export async function restoreSession(
 	event: RequestEvent,
 	config: ResolvedConfig
 ): Promise<SessionLocals> {
+	forgetLogin(event.locals);
 	const identity = await readSessionCookie(event.cookies, config);
 	if (!identity) {
 		if (event.cookies.get(COOKIE_DID)) clearAuthCookies(event.cookies);
@@ -54,11 +82,9 @@ export async function restoreSession(
 				console.warn('atproto-oauth: legacy scope migration deferred');
 			}
 		}
-		return {
-			session,
-			client: new Client({ handler: session }),
-			did
-		};
+		const client = new Client({ handler: session });
+		logins.set(event.locals, { config, session, identity });
+		return { session, client, did };
 	} catch (e) {
 		// Only clear cookies for genuinely unrecoverable failures.
 		// Transient errors (network, KV blip) preserve the cookie so the

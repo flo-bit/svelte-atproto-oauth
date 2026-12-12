@@ -15,6 +15,7 @@ import { grantInfo, type GrantInfo } from './grant.js';
 import { createOAuthClient } from './oauth.js';
 import { clearAuthCookies } from './cookies.js';
 import { boundSession, readSessionCookie } from './session-cookie.js';
+import { forgetLogin, loginContext } from './session.js';
 import { withSession } from './session-lock.js';
 import { bindingHash, createBrowserBinding, setFlowCookie } from './flow-cookie.js';
 import {
@@ -141,6 +142,18 @@ export function createApi(config: ResolvedConfig) {
 		};
 	}
 
+	/** Current request's restored login partition and expiry (Unix ms), not authorization. */
+	async function getLoginContext(): Promise<{ generation: string; expiresAt: number } | undefined> {
+		let event;
+		try {
+			event = getRequestEvent();
+		} catch {
+			// No active SvelteKit request (for example, in a background job).
+			return undefined;
+		}
+		return event && loginContext(event.locals, config);
+	}
+
 	async function getPermissions(options: { refresh?: boolean } = {}): Promise<PermissionSnapshot> {
 		const { did, session } = getSession();
 		if (!did || !session) return { did: null, requestedScope: null, grantedScope: [] };
@@ -216,6 +229,7 @@ export function createApi(config: ResolvedConfig) {
 	 */
 	async function logout(): Promise<{ ok: true }> {
 		const event = getRequestEvent();
+		forgetLogin(event.locals);
 		const identity = await readSessionCookie(event.cookies, config);
 		const did = identity?.did;
 		if (identity && did) {
@@ -310,7 +324,7 @@ export function createApi(config: ResolvedConfig) {
 	}
 
 	return {
-		startLogin, logout, getSession, getPermissions, can, requestPermissions,
+		startLogin, logout, getSession, getLoginContext, getPermissions, can, requestPermissions,
 		restoreSession, getGrantInfo
 	};
 }

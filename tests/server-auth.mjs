@@ -60,6 +60,71 @@ async function login(ctx, scope = 'atproto', grant = scope) {
 	await restore(ctx);
 }
 
+// Give each hook invocation fresh locals, even when the browser keeps its cookies.
+async function requestContext(ctx, cookies = ctx.t.event.cookies) {
+	ctx.t.event = { ...event(), cookies };
+	return ctx.auth.handle({ event: ctx.t.event, resolve: () => ctx.auth.api.getLoginContext() });
+}
+
+async function signInContext(ctx, did = DID) {
+	ctx.t.did = did;
+	await ctx.auth.api.startLogin({ handle: 'test.example.com', scope: 'atproto' });
+	assert.equal(await callback(ctx, 'atproto', { did }), '/');
+	return requestContext(ctx);
+}
+
+test('login context follows hook restoration, not a DID, token or global current account', async () => {
+	const ctx = await setup();
+	const { api } = ctx.auth;
+	ctx.t.event = undefined;
+	assert.equal(await api.getLoginContext(), undefined);
+	ctx.t.event = event();
+	assert.equal(await requestContext(ctx), undefined);
+	const first = await signInContext(ctx);
+	const browser = ctx.t.event;
+	const identity = await readSessionCookie(browser.cookies, resolveConfig(ctx.config));
+	assert.deepEqual(Object.keys(first).sort(), ['expiresAt', 'generation']);
+	assert.equal(first.expiresAt, identity.expiresAt);
+	assert.ok(first.generation && !first.generation.includes(identity.sessionId));
+	assert.deepEqual(Object.keys(browser.locals).sort(), ['client', 'did', 'session']);
+	assert.deepEqual(Object.keys(api.getSession()).sort(), ['client', 'did', 'session']);
+	const count = ctx.t.requests.length;
+	assert.deepEqual(await api.getLoginContext(), first);
+	assert.equal(ctx.t.requests.length, count);
+	assert.equal(await createAtprotoAuth(ctx.config).api.getLoginContext(), undefined);
+	await api.getPermissions({ refresh: true });
+	assert.deepEqual(await requestContext(ctx), first);
+	ctx.t.event = event();
+	Object.assign(ctx.t.event.locals, browser.locals);
+	assert.equal(await api.getLoginContext(), undefined);
+	const other = await signInContext(ctx, OTHER_DID);
+	assert.notEqual(other.generation, first.generation);
+	ctx.t.event = browser;
+	assert.deepEqual(await api.getLoginContext(), first);
+	const stale = event().cookies;
+	stale.set('did', browser.cookies.get('did'));
+	const replacement = await signInContext(ctx);
+	assert.notEqual(replacement.generation, first.generation);
+	assert.equal(await requestContext(ctx, stale), undefined);
+	assert.deepEqual(await requestContext(ctx, browser.cookies), replacement);
+	await api.logout();
+	assert.equal(await api.getLoginContext(), undefined);
+	assert.equal(await requestContext(ctx), undefined);
+});
+
+test('login context misses on failed restore and at the exact login deadline', async (t) => {
+	const ctx = await setup();
+	const first = await signInContext(ctx);
+	ctx.sessions.data.get(DID).tokenSet.expires_at = 0;
+	ctx.t.tokenError = true;
+	assert.equal(await requestContext(ctx), undefined);
+	ctx.t.tokenError = false;
+	assert.deepEqual(await requestContext(ctx), first);
+	t.mock.method(Date, 'now', () => first.expiresAt);
+	assert.equal(await ctx.auth.api.getLoginContext(), undefined);
+	assert.equal(await requestContext(ctx), undefined);
+});
+
 test('existing login requests configured scope; override requests exactly identity', async () => {
 	const ctx = await setup();
 	await ctx.auth.api.startLogin({ handle: 'test.example.com' });
