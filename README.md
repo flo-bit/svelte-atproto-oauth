@@ -114,7 +114,7 @@ Per request, `event.locals.{ did, session, client }` is populated for any signed
 |---|---|
 | `/server` | `createAtprotoAuth`, types — server (confidential / loopback) flow |
 | `/server/stores/memory` | `memory()` |
-| `/server/stores/cloudflare` | `cloudflareKV(bindingName \| namespace, opts?)`, `cloudflareD1Sessions(bindingName \| database, opts?)`, `d1SessionSchema()`, `pruneD1Sessions(database)` |
+| `/server/stores/cloudflare` | `cloudflareKV(bindingName \| namespace, opts?)`, `cloudflareD1Sessions(bindingName \| database, opts?)`, `d1SessionSchema()`, `pruneD1Sessions(database)`, `cloudflareD1IssuerMetadata(bindingName \| database, { namespace })`, `d1IssuerMetadataSchema()` |
 | `/server/stores/upstash` | `upstashRedis({ url, token })` |
 | `/client` | `login(handle, options?)`, `signup(options?)`, `requestPermissions(scope, options?)`, `logout()` — helpers for the **server** flow |
 | `/browser` | `createAtprotoBrowserAuth` — full **browser-only** flow for static-site deploys (GH Pages, etc.) |
@@ -727,6 +727,32 @@ Options: `table` (default `oauth_sessions`; pass the same name to `d1SessionSche
 4. Deploy. **Everyone is signed out once** and signs in again: the new table starts empty, and tokens are not copied over. The old grants stay in KV and at the authorization server until they expire; you can delete the old session keys once nothing else uses that namespace.
 
 The `@svelte-atproto/sv` add-on does not set this up yet; follow the steps above after scaffolding with `storage:cloudflare`.
+
+### Optional: share public issuer metadata across Workers
+
+By default, each auth instance caches OAuth discovery in memory. To avoid fetching the same public authorization server metadata again on a cold session restore, add this standalone migration to the **app database**, not the dedicated OAuth session database. Apply it locally too; this table is not created on demand.
+
+```sql
+-- Output of d1IssuerMetadataSchema()
+CREATE TABLE IF NOT EXISTS oauth_issuer_metadata (
+	cache_key TEXT PRIMARY KEY NOT NULL,
+	metadata TEXT NOT NULL,
+	fetched_at INTEGER NOT NULL
+);
+```
+
+```ts
+import { cloudflareD1IssuerMetadata } from '@svelte-atproto/oauth/server/stores/cloudflare';
+
+export const atproto = createAtprotoAuth({
+  // ...existing session, state and client configuration
+  issuerMetadataCache: cloudflareD1IssuerMetadata('DB', { namespace: 'my-app' })
+});
+```
+
+Use a distinct namespace per app and transport environment. Keys also include the app origin, network mode and network namespace, and exact issuer. A delegated client on a different network remains memory-only. **Only trusted server code may write this table**: metadata determines where OAuth requests are sent. The SDK schema and issuer are checked again on read; validation cannot authenticate the writer.
+
+A warm hit needs no D1 query. A cold hit costs one read. Missing, malformed, expired or unavailable cache entries fall back to SDK discovery. A network fetch can update the table and evict old rows in one batch (500 rows total, 2 KiB keys, 8 KiB metadata). Entries are usable for less than two minutes from lookup, not from the last read; expired rows can remain until replaced or evicted. As with the memory cache, an endpoint change can take that long to propagate. The SDK still verifies the issuer over the network during refresh and honors forced discovery. Session checks and locks are unchanged. No token, nonce, identity result, protected-resource metadata or HTTP response is shared by this cache.
 
 ### Acting for an account from another request
 

@@ -3,7 +3,8 @@
 // file is its own isolate.
 import { createAtprotoAuth } from '../../dist/server/index.mjs';
 import {
-	cloudflareD1Sessions, cloudflareKV, d1SessionSchema, pruneD1Sessions
+	cloudflareD1Sessions, cloudflareKV, d1SessionSchema, pruneD1Sessions,
+	cloudflareD1IssuerMetadata, d1IssuerMetadataSchema
 } from '../../dist/server/stores/cloudflare.mjs';
 
 const DID = 'did:plc:aaaaaaaaaaaaaaaaaaaaaaaa';
@@ -21,6 +22,7 @@ function setup(env) {
 		// By name: resolved through `cloudflare:workers`, as on SvelteKit 3.
 		sessions: cloudflareD1Sessions('OAUTH_DB', { leaseMs: Number(env.LEASE_MS ?? 30000) }),
 		states: cloudflareKV(env.OAUTH_STATES, { ttl: 600 }),
+		issuerMetadataCache: cloudflareD1IssuerMetadata('APP_DB', { namespace: 'test' }),
 		// All OAuth and PDS traffic goes to the scripted server Worker.
 		fetch: (input, init) => env.AS.fetch(new Request(input, init)),
 		actorResolver: {
@@ -58,6 +60,7 @@ export default {
 			switch (url.pathname) {
 				case '/migrate':
 					await env.OAUTH_DB.prepare(d1SessionSchema()).run();
+					await env.APP_DB.prepare(d1IssuerMetadataSchema()).run();
 					return Response.json({ ok: true });
 				case '/seed':
 					await seed(env, Number(url.searchParams.get('expiresAt')));
