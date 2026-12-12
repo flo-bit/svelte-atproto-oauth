@@ -1,5 +1,11 @@
 # @svelte-atproto/oauth
 
+## 0.10.0
+
+### Minor Changes
+
+- 35dc6f5: Add an optional `issuerMetadataCache` for public OAuth issuer metadata and a `cloudflareD1IssuerMetadata` adapter. Apply `d1IssuerMetadataSchema()` to the app database to share the existing two-minute discovery window across Worker restarts. Session storage and the default memory caches are unchanged.
+
 ## 0.9.0
 
 ### Minor Changes
