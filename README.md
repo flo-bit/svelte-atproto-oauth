@@ -136,6 +136,7 @@ atproto.api.getPermissions({ refresh? }) // → { did, requestedScope, grantedSc
 atproto.api.can({ type: 'repo', collection, action: 'create' }) // → boolean
 atproto.api.logout()              // deletes the stored session, revokes it, clears cookies
 atproto.api.getSession()          // → { did, session, client } from event.locals
+await atproto.api.getLoginContext() // → { generation: string, expiresAt: number } | undefined
 atproto.api.restoreSession(did)   // → { did, session, client } | null, for any stored account
 atproto.api.getGrantInfo(did)     // → issue/refresh times and lifetime estimates, or null
 atproto.delegated.{start,finish,list,has,restore,revoke}  // sessions on accounts the signed-in person was approved for
@@ -150,6 +151,12 @@ Every server login, signup, and permission upgrade is bound to the initiating br
 Signed session cookies include a login-generation identifier and a server-checked expiry, not just a DID. Restoration and SDK token reads require the stored generation to match. Logout and a subsequent login cannot revive an old cookie, and a stale cookie cannot log out the replacement session. Session storage remains keyed by DID: a new login or permission upgrade for the same DID replaces that account's previous login, including in other browsers, and revokes the grant it replaced. Permission upgrades and token refreshes preserve the current generation. These guarantees require the locking and storage consistency described below.
 
 `POST /oauth/login` accepts `scope` in JSON or repeated form fields. `POST /oauth/permissions` accepts `{ scope, requirements?, previousScope?, returnTo? }` and returns `{ url: string | null }`.
+
+### Scoping a private server cache
+
+Call `await atproto.api.getLoginContext()` after this instance's hook restores the request. Skip the cache on `undefined` (no restored login, logout or expiry). The opaque `generation` partitions entries by login, even for successive logins by the same DID. It survives refresh and permission upgrades, so check permissions separately. `expiresAt` is the validated login deadline in Unix milliseconds, **not** token or grant expiry. Cap reuse by the earliest applicable deadline.
+
+This is a request snapshot, not authorization or a live revocation check. It makes no storage or network calls and cannot detect another request signing out mid-flight. `restoreSession(did)` does not populate it. Keep the result server-side; if a browser needs a correlation hint, derive a separate purpose-specific hash that includes the viewer and resource. Never put personalized responses in a shared public cache.
 
 ### Config (selected fields)
 
