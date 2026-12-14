@@ -8,6 +8,7 @@ import type { Did } from '@atcute/lexicons';
 import { building, dev } from '$app/env';
 import { normalizeScope, validateScope } from '../permissions/index.js';
 import { localRequestLock, type RequestLock } from './lock.js';
+import { rpcReplay, type RpcReplay } from './rpc-replay.js';
 import type { GrantLifetimesOption } from './grant.js';
 import {
 	createActorResolver,
@@ -147,6 +148,9 @@ export interface AtprotoAuthConfig extends IdentityOptions {
 	 */
 	scope?: string | readonly string[];
 
+	/** Standalone RPC tokens to replay only while granted and declared. Include retired audiences. */
+	replayGrantedRpc?: readonly string[];
+
 	/**
 	 * PDS URL used for new-account signup. Leave undefined to disable
 	 * signup. The user picks dev vs prod themselves
@@ -230,6 +234,7 @@ export interface ResolvedConfig {
 	cookieMaxAge: number;
 	scope: string[];
 	scopeString: string;
+	rpcReplay: RpcReplay;
 	resolveSessions: () => AnyStore;
 	resolveStates: () => AnyStore;
 	requestLock: RequestLock;
@@ -366,6 +371,7 @@ export function resolveConfig(c: AtprotoAuthConfig): ResolvedConfig {
 		cookieMaxAge: c.cookieMaxAge ?? DEFAULT_MAX_AGE,
 		scope,
 		scopeString: scope.join(' '),
+		rpcReplay: rpcReplay(c.replayGrantedRpc, scope),
 		resolveSessions,
 		resolveStates: asFactory(states, memStates, 'states'),
 		requestLock: c.requestLock ?? localRequestLock,

@@ -12,7 +12,7 @@ export type Capability =
 
 export interface PermissionSnapshot {
 	did: string | null;
-	/** Original request tokens, including include: references; null for unknown legacy history. */
+	/** Request history, subject to server replay policy; null for unknown legacy history. */
 	requestedScope: string[] | null;
 	/** Current token's grant. Never inferred from configuration or a permission-set document. */
 	grantedScope: string[];
@@ -133,6 +133,17 @@ function parse(token: string): Parsed | null {
 	} catch {
 		return null;
 	}
+}
+
+/** Decode only a single concrete RPC, never a set, wildcard or attenuated token. */
+export function standaloneRpc(token: string): Extract<Capability, { type: 'rpc' }> | null {
+	const parsed = parse(token);
+	if (parsed?.resource !== 'rpc') return null;
+	const methods = parsed.params.get('lxm')!;
+	const [aud] = parsed.params.get('aud')!;
+	return methods.length === 1 && methods[0] !== '*' && aud !== '*'
+		? { type: 'rpc', lxm: methods[0], aud }
+		: null;
 }
 
 function mimeCovers(granted: string, needed: string): boolean {
