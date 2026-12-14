@@ -7,6 +7,7 @@ import {
 	type Scope
 } from '../permissions/index.js';
 import type { RequestLock } from './lock.js';
+import type { RpcReplay } from './rpc-replay.js';
 
 export interface AuthorizationHistory {
 	version: 1;
@@ -84,7 +85,8 @@ export class AuthorizationUpgradeError extends Error {
 export function authorizationSessions(
 	store: Store<Did, StoredSession>,
 	flow?: AuthorizationState | null,
-	lock?: RequestLock
+	lock?: RequestLock,
+	replay?: RpcReplay
 ): Store<Did, StoredSession> {
 	const snapshots = new Map<Did, SessionWithHistory>();
 	return {
@@ -118,13 +120,18 @@ export function authorizationSessions(
 						if (!previous || !flow.sessionId || previous.svelteAtprotoSessionId !== flow.sessionId)
 							throw new AuthorizationUpgradeError('stale_upgrade');
 						const history = requestedScope(previous);
-						// A newer upgrade may have completed since this flow began. Never silently lose its request tokens.
-						if (history && history.some((s) => !flow.requestedScope.includes(s)))
-							throw new AuthorizationUpgradeError('stale_upgrade');
+						const latest = previous.tokenSet.scope;
+						const carried = replay && history ? replay.history(history, latest) : history;
+						// Check both directions: no lost concurrent requests and no stale replay.
 						if (
-							(flow.previousGrant &&
-								!preservesScopes(session.tokenSet.scope, flow.previousGrant)) ||
-							(previous && !preservesScopes(session.tokenSet.scope, previous.tokenSet.scope))
+							carried?.some((s) => !flow.requestedScope.includes(s)) ||
+							(replay && !replay.accepts(flow, latest))
+						)
+							throw new AuthorizationUpgradeError('stale_upgrade');
+						const conserved = replay?.conserved(latest, history) ?? latest;
+						if (
+							(flow.previousGrant && !preservesScopes(session.tokenSet.scope, flow.previousGrant)) ||
+							!preservesScopes(session.tokenSet.scope, conserved)
 						)
 							throw new AuthorizationUpgradeError('reduced_grant');
 					}
@@ -132,7 +139,11 @@ export function authorizationSessions(
 					const now = Date.now();
 					await store.set(did, {
 						...session,
-						svelteAtproto: { version: 1, requestedScope: flow.requestedScope },
+						svelteAtproto: {
+							version: 1,
+							requestedScope: replay?.history(flow.requestedScope, session.tokenSet.scope)
+								?? flow.requestedScope
+						},
 						svelteAtprotoGrant: { issuedAt: now, refreshedAt: now },
 						svelteAtprotoSessionId: flow.sessionId ?? crypto.randomUUID()
 					} as SessionWithHistory);

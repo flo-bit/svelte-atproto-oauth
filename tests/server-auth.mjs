@@ -201,6 +201,136 @@ test('already granted direct permissions and concrete include requirements skip 
 	assert.equal(ctx.t.requests.length, count);
 	assert.ok((await ctx.auth.api.requestPermissions({ scope: INCLUDE })).url);
 });
+const rpc = 'rpc?aud=did:web:one.example%23svc&lxm=app.example.submit';
+const equivalent = 'rpc:app.example.submit?aud=did%3Aweb%3Aone.example%23svc';
+const replacement = rpc.replace('one.example', 'two.example');
+const otherRpc = rpc.replace('submit', 'read');
+const lastScope = (ctx) => ctx.t.requests.findLast((r) => r.path === '/par').body.get('scope');
+function enableReplay(ctx, scope = ctx.config.scope) {
+	Object.assign(ctx.config, { scope, replayGrantedRpc: [rpc, replacement] });
+	ctx.auth = createAtprotoAuth(ctx.config);
+}
+
+test('RPC replay rejects ambiguous selectors', () => {
+	for (const token of [POST, INCLUDE, `${rpc}&lxm=app.example.read`, `${rpc}&unknown=1`,
+		rpc.replace('app.example.submit', '*'), 'rpc:app.example.submit?aud=*']) {
+		assert.throws(() => resolveConfig({ cookieSecret: secret, replayGrantedRpc: [token] }), /standalone/);
+	}
+});
+
+test('default replay is unchanged; opt-in filters legacy partial history and previousScope', async () => {
+	const ctx = await setup(['atproto', rpc, POST, otherRpc]);
+	await login(ctx, `atproto ${rpc} ${otherRpc}`, 'atproto');
+	await ctx.auth.api.requestPermissions({ scope: POST });
+	assert.equal(lastScope(ctx), `atproto ${rpc} ${otherRpc} ${POST}`);
+	const legacyFlow = [...ctx.states.data.keys()].at(-1);
+	const retired = createAtprotoAuth({ ...ctx.config, scope: ['atproto', POST, otherRpc] });
+	await assert.rejects(retired.api.requestPermissions({ scope: POST }), /not declared/);
+	enableReplay(ctx);
+	assert.equal(await callback(ctx, `atproto ${rpc} ${POST}`, { stateId: legacyFlow }), '/?error=auth_failed');
+	await ctx.auth.api.requestPermissions({ scope: POST, previousScope: [rpc, otherRpc] });
+	assert.equal(lastScope(ctx), `atproto ${otherRpc} ${POST}`);
+	assert.equal(await callback(ctx, `atproto ${POST}`), '/');
+});
+
+test('partial RPC consent needs explicit retry; equivalent grants carry the declared token', async () => {
+	const ctx = await setup(['atproto', rpc, POST, BLOB]);
+	enableReplay(ctx);
+	await login(ctx);
+	await ctx.auth.api.requestPermissions({ scope: rpc });
+	assert.equal(await callback(ctx, 'atproto'), '/?error=permissions_missing');
+	await restore(ctx);
+	assert.deepEqual((await ctx.auth.api.getPermissions()).requestedScope, ['atproto']);
+	await ctx.auth.api.requestPermissions({ scope: POST });
+	assert.equal(lastScope(ctx), `atproto ${POST}`);
+	assert.equal(await callback(ctx, `atproto ${POST}`), '/');
+	await restore(ctx);
+	await ctx.auth.api.requestPermissions({ scope: rpc });
+	assert.equal(lastScope(ctx), `atproto ${POST} ${rpc}`);
+	assert.equal(await callback(ctx, `atproto ${POST} ${equivalent}`), '/');
+	await restore(ctx);
+	await ctx.auth.api.requestPermissions({ scope: BLOB });
+	assert.equal(lastScope(ctx), `atproto ${POST} ${rpc} ${BLOB}`);
+	assert.equal(await callback(ctx, `atproto ${POST} ${BLOB}`), '/?error=auth_failed');
+});
+
+test('retirement exempts only the former audience, not other methods or current grants', async () => {
+	const ctx = await setup(['atproto', rpc, replacement, otherRpc, POST]);
+	await login(ctx, `atproto ${rpc} ${replacement} ${otherRpc}`, `atproto ${equivalent} ${replacement} ${otherRpc}`);
+	enableReplay(ctx, ['atproto', replacement, otherRpc, POST]);
+	await assert.rejects(ctx.auth.api.requestPermissions({ scope: rpc }), /not declared/);
+	for (const retained of [replacement, otherRpc, `${replacement} ${otherRpc}`]) {
+		await ctx.auth.api.requestPermissions({ scope: POST });
+		assert.equal(lastScope(ctx), `atproto ${replacement} ${otherRpc} ${POST}`);
+		assert.equal(await callback(ctx, `atproto ${retained} ${POST}`),
+			retained.includes(' ') ? '/' : '/?error=auth_failed');
+	}
+});
+
+test('an equivalent declaration is still active, and broader grants are never retired', async () => {
+	const ctx = await setup(['atproto', rpc, POST]);
+	await login(ctx, `atproto ${rpc}`);
+	enableReplay(ctx, ['atproto', equivalent, POST]);
+	await ctx.auth.api.requestPermissions({ scope: POST });
+	assert.equal(lastScope(ctx), `atproto ${equivalent} ${POST}`);
+	assert.equal(await callback(ctx, `atproto ${POST}`), '/?error=auth_failed');
+	ctx.t.nextRefreshScope = `atproto ${rpc}&lxm=app.example.read`;
+	await ctx.auth.api.getPermissions({ refresh: true });
+	enableReplay(ctx, ['atproto', POST]);
+	await ctx.auth.api.requestPermissions({ scope: POST });
+	assert.equal(await callback(ctx, `atproto ${POST}`), '/?error=auth_failed');
+});
+
+test('compatible concurrent upgrades can both retire the same RPC', async () => {
+	const ctx = await setup(['atproto', rpc, POST, BLOB]);
+	await login(ctx, `atproto ${rpc}`);
+	enableReplay(ctx, ['atproto', POST, BLOB]);
+	await ctx.auth.api.requestPermissions({ scope: POST });
+	const first = [...ctx.states.data.keys()].at(-1);
+	await ctx.auth.api.requestPermissions({ scope: [POST, BLOB] });
+	assert.equal(await callback(ctx, `atproto ${POST}`, { stateId: first }), '/');
+	assert.equal(await callback(ctx, `atproto ${POST} ${BLOB}`), '/');
+});
+
+test('a retired selector cannot discard a grant expanded from an include', async () => {
+	const ctx = await setup(['atproto', INCLUDE, POST]);
+	enableReplay(ctx);
+	await login(ctx, `atproto ${INCLUDE}`, `atproto ${equivalent}`);
+	await ctx.auth.api.requestPermissions({ scope: POST });
+	assert.equal(lastScope(ctx), `atproto ${INCLUDE} ${POST}`);
+	assert.equal(await callback(ctx, `atproto ${POST}`), '/?error=auth_failed');
+});
+
+test('replay rejects pending upgrades after retirement or loss of the carried grant', async () => {
+	const ctx = await setup(['atproto', rpc, POST]);
+	enableReplay(ctx);
+	await login(ctx, `atproto ${rpc}`);
+	await ctx.auth.api.requestPermissions({ scope: POST });
+	ctx.t.nextRefreshScope = 'atproto';
+	await ctx.auth.api.getPermissions({ refresh: true });
+	assert.equal(await callback(ctx, `atproto ${rpc} ${POST}`), '/?error=auth_failed');
+	await ctx.auth.api.requestPermissions({ scope: rpc });
+	enableReplay(ctx, ['atproto', POST]);
+	assert.equal(await callback(ctx, `atproto ${rpc}`), '/?error=auth_failed');
+	assert.equal(ctx.sessions.data.get(DID).tokenSet.scope, 'atproto');
+});
+
+test('a concurrent approval remains protected after a partial grant', async () => {
+	const ctx = await setup(['atproto', rpc, POST]);
+	enableReplay(ctx);
+	await login(ctx, `atproto ${rpc}`, 'atproto');
+	await ctx.auth.api.requestPermissions({ scope: POST });
+	const early = [...ctx.states.data.keys()].at(-1);
+	await ctx.auth.api.requestPermissions({ scope: rpc });
+	const competing = [...ctx.states.data.keys()].at(-1);
+	await ctx.auth.api.requestPermissions({ scope: rpc });
+	assert.equal(await callback(ctx, `atproto ${equivalent}`), '/');
+	// Identical requests pass the history check but must still conserve the new grant.
+	assert.equal(await callback(ctx, 'atproto', { stateId: competing }), '/?error=auth_failed');
+	assert.equal(await callback(ctx, `atproto ${POST}`, { stateId: early }), '/?error=auth_failed');
+	assert.equal(ctx.sessions.data.get(DID).tokenSet.scope, `atproto ${equivalent}`);
+});
+
 test('partial grant reports missing new permissions without claiming a successful upgrade', async () => {
 	const ctx = await setup();
 	await login(ctx);
