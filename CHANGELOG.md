@@ -1,5 +1,11 @@
 # @svelte-atproto/oauth
 
+## 0.11.0
+
+### Minor Changes
+
+- dbe1e8d: Add `replayGrantedRpc` to `createAtprotoAuth` for optional standalone RPC permissions. Incremental requests replay selected tokens only while granted and declared, allow explicit retries after partial consent, and can retire former audiences without dropping unrelated grants. The default replay policy is unchanged.
+
 ## 0.10.0
 
 ### Minor Changes
