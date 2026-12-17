@@ -272,6 +272,28 @@ await auth.api.requestPermissions({ scope: submit });
 - On rotation or disablement, remove old tokens from `scope` but **keep them in `replayGrantedRpc`** on all instances while old sessions can exist. This lets a subsequent upgrade drop a retired standalone grant with matching stored request history. It does not revoke access. Other grants, including composite grants and grants without matching standalone history, remain protected. Do not select RPCs shared with permission sets: expanded grants do not identify their source. Overlapping declarations, unknown history or stale in-flight requests may require recovery or a fresh authorization.
 - Deploy consistently before enabling the feature. Restart stale flows rather than editing stored history. No store migration is required. This policy does not change browser-only or delegated auth, login requests, or the pure `upgradeScope` helper.
 
+### Optional exact permissions (server only)
+
+`replayGrantedScopes` applies the same policy to any single permission token, for example a narrowly targeted Space grant. Only the exact permission counts:
+
+```ts
+const report = 'space:app.example.inbox?authority=did:plc:team&skey=self&collection=app.example.report&action=create';
+const auth = createAtprotoAuth({
+  ...config,
+  scope: ['atproto', 'repo:app.example.post', report],
+  replayGrantedScopes: [report] // plus retired ones
+});
+await auth.api.startLogin({ handle }); // requests atproto repo:app.example.post
+await auth.api.requestPermissions({ scope: report }); // only on the explicit action
+```
+
+- Selected tokens are left out of the default login request (when `scope` is omitted) but stay in client metadata. Explicit login scopes are sent unchanged. This is a request policy, not gesture enforcement: only pass a selected token as an explicit scope from the intended action.
+- A grant matches only if it is the same token after normalizing parameter order, duplicate values and percent-encoding. For `repo`, `rpc`, `blob`, `account` and `identity`, the positional and named forms of the primary value are also equal. For other resources, including `space`, they are not: `space:x` and `space?type=x` are different, so such a respelling fails closed. A broader, narrower or partially granted token never matches, so the feature is not treated as granted and is not replayed. `exactScope(token)` from `/permissions` returns the identity used.
+- Each entry must be one token without whitespace or `*`. `atproto`, `transition:`, `include:` and syntactically malformed tokens are rejected, as is a token also selected by `replayGrantedRpc` or matching two declarations. This is a syntax check, not validation of unknown resources' parameters. The two options can be combined.
+- A selected token passed to `requestPermissions` is checked on its own, also with `requirements` or other tokens in the same request: the call skips authorization, and the callback reports success, only if the exact permission is held.
+- History, explicit retry, stale-upgrade, conservation and retirement rules are those of `replayGrantedRpc` above, with exact matching instead of coverage. A grant returned in an equivalent spelling is conserved on later upgrades. Retirement does not drop a grant that another declaration still covers; overlap between opaque tokens such as Space grants cannot be detected, so avoid overlapping Space declarations.
+- **Partial consent recovery.** A partial grant of a selected token (for example one of two collections) is reported as `permissions_missing` and leaves request history, but it stays in the grant, where it is protected like any other opaque token. Later upgrades, including an explicit retry, then fail with `auth_failed` unless the server returns that partial token again. Recover with a fresh explicit authorization, `startLogin({ handle, scope: [...] })` with the full desired scope, rather than `requestPermissions`. Omitting or declining the token entirely does not have this problem.
+
 ### Permission sets and capability checks
 
 An `include:` reference is not proof of its contents. Supply concrete `requirements` to skip consent when the feature is already granted:
@@ -332,7 +354,7 @@ Only explicit `insufficient_scope`/`InsufficientScope` errors on 401/403 respons
 
 Generation-bound sessions do not sign out just because configured scopes change. Legacy server scope-history cookies can still migrate for an otherwise valid generation-bound session. Existing browser sessions acquire a login generation when starting their first upgrade, without inventing requested-scope history. Browser callbacks must return to the initiating tab with its pending authorization intact; callbacks without that state and old unbound upgrade flows fail closed and must be restarted. If an incremental request raises `PermissionHistoryUnavailableError`, provide `previousScope` with the known original request, or explicitly log in with the full desired scope; expanded sets cannot safely reconstruct legacy history.
 
-Removing a declaration does not revoke existing access. By default, an upgrade retaining a no-longer-declared token fails validation rather than silently dropping it. See `replayGrantedRpc` above for the narrow server opt-in. Loopback client IDs embed scopes, so changing declarations during development can still invalidate old refresh tokens.
+Removing a declaration does not revoke existing access. By default, an upgrade retaining a no-longer-declared token fails validation rather than silently dropping it. See `replayGrantedRpc` and `replayGrantedScopes` above for the narrow server opt-ins. Loopback client IDs embed scopes, so changing declarations during development can still invalidate old refresh tokens.
 
 **Logout can fail, with every store:** `atproto.api.logout()` throws a 503 when the stored session could not be deleted, and the `/client` `logout()` helper rejects (and does not redirect) when the request failed or the response was not a success. Earlier versions cleared the cookies and redirected regardless. Handle the rejection, for example `logout().catch(() => (message = 'Could not sign out. Try again.'))`; a bare `onclick={logout}` leaves an unhandled rejection.
 

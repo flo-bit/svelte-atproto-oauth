@@ -205,6 +205,7 @@ const rpc = 'rpc?aud=did:web:one.example%23svc&lxm=app.example.submit';
 const equivalent = 'rpc:app.example.submit?aud=did%3Aweb%3Aone.example%23svc';
 const replacement = rpc.replace('one.example', 'two.example');
 const otherRpc = rpc.replace('submit', 'read');
+const RPC_OTHER = otherRpc;
 const lastScope = (ctx) => ctx.t.requests.findLast((r) => r.path === '/par').body.get('scope');
 function enableReplay(ctx, scope = ctx.config.scope) {
 	Object.assign(ctx.config, { scope, replayGrantedRpc: [rpc, replacement] });
@@ -329,6 +330,218 @@ test('a concurrent approval remains protected after a partial grant', async () =
 	assert.equal(await callback(ctx, 'atproto', { stateId: competing }), '/?error=auth_failed');
 	assert.equal(await callback(ctx, `atproto ${POST}`, { stateId: early }), '/?error=auth_failed');
 	assert.equal(ctx.sessions.data.get(DID).tokenSet.scope, `atproto ${equivalent}`);
+});
+
+// Exact replay with RSVP's actual direct-intake Space create grant.
+const group = 'did:plc:cccccccccccccccccccccccc';
+const space = (g = group) =>
+	`space:tools.atmo.moderation.intake?authority=${g}&skey=self&collection=tools.atmo.moderation.appeal&collection=tools.atmo.moderation.report&action=create`;
+const report = space();
+// A PDS may answer with another parameter order and percent-encoding.
+const reportGranted = `space:tools.atmo.moderation.intake?action=create&collection=tools.atmo.moderation.report&skey=self&authority=${group.replaceAll(':', '%3A')}&collection=tools.atmo.moderation.appeal`;
+const formerGroup = 'did:plc:dddddddddddddddddddddddd';
+const formerReport = space(formerGroup);
+const formerRpc = 'rpc?aud=did:web:mod.example.com%23atmo_mod&lxm=tools.atmo.moderation.createReport';
+function enableScopes(ctx, scope = ctx.config.scope, extra = {}) {
+	Object.assign(ctx.config, { scope, replayGrantedScopes: [report, formerReport], ...extra });
+	ctx.auth = createAtprotoAuth(ctx.config);
+}
+const history = (ctx) => ctx.sessions.data.get(DID).svelteAtproto.requestedScope;
+
+test('exact scope replay rejects ambiguous, broad or overlapping selectors', () => {
+	for (const token of [INCLUDE, 'atproto', 'transition:generic', `${report} ${POST}`, 'repo:*',
+		BLOB, 'rpc:app.example.submit?aud=*', `${POST}&unknown=1`, 'space:', 'space:x?%zz=1', '']) {
+		assert.throws(() => resolveConfig({ cookieSecret: secret, replayGrantedScopes: [token] }), /replayGrantedScopes/, token);
+	}
+	assert.throws(() => resolveConfig({ cookieSecret: secret, replayGrantedRpc: [rpc], replayGrantedScopes: [equivalent] }), /both/);
+	assert.throws(() => resolveConfig({ cookieSecret: secret, replayGrantedRpc: [rpc], replayGrantedScopes: [`${rpc}&lxm=app.example.submit`] }), /both/);
+	assert.throws(() => resolveConfig({ cookieSecret: secret, scope: ['atproto', report, reportGranted], replayGrantedScopes: [report] }), /more than one/);
+	assert.doesNotThrow(() => resolveConfig({ cookieSecret: secret, replayGrantedScopes: [report, POST, rpc] }));
+});
+
+test('default login omits exact optional scopes but metadata still declares them', async () => {
+	const ctx = await setup(['atproto', POST, report]);
+	enableScopes(ctx);
+	await ctx.auth.api.startLogin({ handle: 'test.example.com' });
+	assert.equal(lastScope(ctx), `atproto ${POST}`);
+	assert.ok(createOAuthClient(resolveConfig(ctx.config)).metadata.scope.split(' ').includes(report));
+	// An explicit login request is still honoured.
+	await ctx.auth.api.startLogin({ handle: 'test.example.com', scope: ['atproto', report] });
+	assert.equal(lastScope(ctx), `atproto ${report}`);
+	// Callers without the option keep the full default.
+	const plain = await setup(['atproto', POST, report]);
+	await plain.auth.api.startLogin({ handle: 'test.example.com' });
+	assert.equal(lastScope(plain), `atproto ${POST} ${report}`);
+});
+
+test('declined or dropped exact scope is asked for only on an explicit retry', async () => {
+	const ctx = await setup(['atproto', POST, BLOB, RPC_OTHER, report]);
+	enableScopes(ctx);
+	await login(ctx, `atproto ${POST}`);
+	await ctx.auth.api.requestPermissions({ scope: report });
+	assert.equal(lastScope(ctx), `atproto ${POST} ${report}`);
+	// Partial consent: other permissions kept, report declined.
+	assert.equal(await callback(ctx, `atproto ${POST}`), '/?error=permissions_missing');
+	await restore(ctx);
+	assert.deepEqual(history(ctx), ['atproto', POST]);
+	await ctx.auth.api.requestPermissions({ scope: BLOB });
+	assert.equal(lastScope(ctx), `atproto ${POST} ${BLOB}`);
+	assert.equal(await callback(ctx, `atproto ${POST} ${BLOB}`), '/');
+	await restore(ctx);
+	// Explicit retry, granted in another spelling.
+	await ctx.auth.api.requestPermissions({ scope: report });
+	assert.equal(lastScope(ctx), `atproto ${POST} ${BLOB} ${report}`);
+	assert.equal(await callback(ctx, `atproto ${POST} ${BLOB} ${reportGranted}`), '/');
+	await restore(ctx);
+	assert.deepEqual(history(ctx), ['atproto', POST, BLOB, report]);
+	const count = ctx.t.requests.length;
+	assert.deepEqual(await ctx.auth.api.requestPermissions({ scope: report }), { url: null });
+	assert.equal(ctx.t.requests.length, count);
+	// Unrelated upgrade replays the granted report and must keep it.
+	await ctx.auth.api.requestPermissions({ scope: RPC_OTHER });
+	assert.equal(lastScope(ctx), `atproto ${POST} ${BLOB} ${report} ${RPC_OTHER}`);
+	assert.equal(await callback(ctx, `atproto ${POST} ${BLOB} ${RPC_OTHER}`), '/?error=auth_failed');
+	await restore(ctx);
+	await ctx.auth.api.requestPermissions({ scope: RPC_OTHER });
+	assert.equal(await callback(ctx, `atproto ${POST} ${BLOB} ${reportGranted} ${RPC_OTHER}`), '/');
+	// Later dropped by the PDS on refresh: unrelated upgrades stop asking for it.
+	await restore(ctx);
+	ctx.t.nextRefreshScope = `atproto ${POST} ${BLOB} ${RPC_OTHER}`;
+	await ctx.auth.api.getPermissions({ refresh: true });
+	await restore(ctx);
+	await ctx.auth.api.requestPermissions({ scope: report.replace('&action=create', '') }).catch((e) => assert.match(e.message, /not declared/));
+	ctx.config.scope.push('repo:app.example.other');
+	ctx.auth = createAtprotoAuth(ctx.config);
+	await ctx.auth.api.requestPermissions({ scope: 'repo:app.example.other' });
+	assert.equal(lastScope(ctx), `atproto ${POST} ${BLOB} ${RPC_OTHER} repo:app.example.other`);
+	assert.equal(await callback(ctx, `atproto ${POST} ${BLOB} ${RPC_OTHER} repo:app.example.other`), '/');
+	await ctx.auth.api.startLogin({ handle: 'test.example.com' });
+	assert.equal(lastScope(ctx), `atproto ${POST} ${BLOB} ${RPC_OTHER} repo:app.example.other`);
+});
+
+test('exact matching never accepts a broader, narrower or partial Space grant', async () => {
+	const ctx = await setup(['atproto', POST, report]);
+	enableScopes(ctx);
+	await login(ctx, 'atproto');
+	const partial = report.replace('&collection=tools.atmo.moderation.appeal', '');
+	for (const grant of [partial, `${report}&collection=tools.atmo.moderation.other`,
+		report.replace('&action=create', ''), report.replace(group, formerGroup), report.replace('space:', 'space?type=')]) {
+		await ctx.auth.api.requestPermissions({ scope: report });
+		assert.equal(await callback(ctx, `atproto ${grant}`), '/?error=permissions_missing', grant);
+		await restore(ctx);
+		assert.deepEqual(history(ctx), ['atproto']);
+		ctx.t.nextRefreshScope = 'atproto';
+		await ctx.auth.api.getPermissions({ refresh: true });
+	}
+	await ctx.auth.api.requestPermissions({ scope: POST });
+	assert.equal(lastScope(ctx), `atproto ${POST}`);
+});
+
+test('stale exact replay and lost grants are rejected at the callback', async () => {
+	const ctx = await setup(['atproto', POST, BLOB, report]);
+	enableScopes(ctx);
+	await login(ctx, `atproto ${report}`);
+	await ctx.auth.api.requestPermissions({ scope: POST });
+	assert.equal(lastScope(ctx), `atproto ${report} ${POST}`);
+	const stale = [...ctx.states.data.keys()].at(-1);
+	// The grant lost the report after this flow began: its implicit replay is stale.
+	ctx.t.nextRefreshScope = 'atproto';
+	await ctx.auth.api.getPermissions({ refresh: true });
+	assert.equal(await callback(ctx, `atproto ${report} ${POST}`, { stateId: stale }), '/?error=auth_failed');
+	assert.equal(ctx.sessions.data.get(DID).tokenSet.scope, 'atproto');
+	// Parallel: an explicit report request completes before an older unrelated one.
+	await restore(ctx);
+	await ctx.auth.api.requestPermissions({ scope: POST });
+	const early = [...ctx.states.data.keys()].at(-1);
+	await ctx.auth.api.requestPermissions({ scope: report });
+	assert.equal(await callback(ctx, `atproto ${reportGranted}`), '/');
+	assert.equal(await callback(ctx, `atproto ${POST}`, { stateId: early }), '/?error=auth_failed');
+	assert.equal(ctx.sessions.data.get(DID).tokenSet.scope, `atproto ${reportGranted}`);
+});
+
+test('rotation retires only the former exact grant; legacy RPC selectors combine', async () => {
+	const ctx = await setup(['atproto', POST, formerReport, formerRpc]);
+	await login(ctx, `atproto ${formerReport} ${formerRpc}`, `atproto ${formerReport} ${formerRpc} ${RPC_OTHER}`);
+	enableScopes(ctx, ['atproto', POST, BLOB, report], { replayGrantedRpc: [formerRpc] });
+	// Retired tokens are not requested; an unrelated grant outside the history stays protected.
+	await ctx.auth.api.requestPermissions({ scope: POST });
+	assert.equal(lastScope(ctx), `atproto ${POST}`);
+	assert.equal(await callback(ctx, `atproto ${POST}`), '/?error=auth_failed');
+	await ctx.auth.api.requestPermissions({ scope: POST });
+	assert.equal(await callback(ctx, `atproto ${POST} ${RPC_OTHER}`), '/');
+	await restore(ctx);
+	assert.deepEqual(history(ctx), ['atproto', POST]);
+	await assert.rejects(ctx.auth.api.requestPermissions({ scope: formerReport }), /not declared/);
+	// The current report is still only explicit.
+	await ctx.auth.api.requestPermissions({ scope: BLOB });
+	assert.equal(lastScope(ctx), `atproto ${POST} ${BLOB}`);
+});
+
+test('a former exact grant without matching history is never retired', async () => {
+	const ctx = await setup(['atproto', POST, formerReport]);
+	await login(ctx, 'atproto', `atproto ${formerReport}`);
+	enableScopes(ctx, ['atproto', POST, report]);
+	await ctx.auth.api.requestPermissions({ scope: POST });
+	assert.equal(await callback(ctx, `atproto ${POST}`), '/?error=auth_failed');
+});
+
+test('retiring an exact selection keeps a grant still covered by another declaration', async () => {
+	const create = `${POST}?action=create`;
+	for (const startedBefore of [true, false]) {
+		const ctx = await setup(['atproto', POST, create, BLOB]);
+		await login(ctx, `atproto ${POST} ${create}`, `atproto ${create}`);
+		const retire = () => enableScopes(ctx, ['atproto', POST, BLOB], { replayGrantedScopes: [create] });
+		// Snapshot conservation (flow starts after retirement) and latest-grant conservation.
+		if (!startedBefore) retire();
+		await ctx.auth.api.requestPermissions({ scope: BLOB });
+		const flow = [...ctx.states.data.keys()].at(-1);
+		if (startedBefore) retire();
+		assert.equal(await callback(ctx, `atproto ${BLOB}`, { stateId: flow }), '/?error=auth_failed');
+		assert.equal(ctx.sessions.data.get(DID).tokenSet.scope, `atproto ${create}`);
+		await ctx.auth.api.requestPermissions({ scope: BLOB });
+		assert.equal(await callback(ctx, `atproto ${create} ${BLOB}`), '/');
+	}
+});
+
+test('an exact selection is checked on its own in mixed requests and with requirements', async () => {
+	const ctx = await setup(['atproto', POST, INCLUDE, report]);
+	enableScopes(ctx);
+	await login(ctx);
+	const repoCreate = { type: 'repo', collection: 'app.example.post', action: 'create' };
+	for (const requirements of [undefined, [repoCreate]]) {
+		await ctx.auth.api.requestPermissions({ scope: [INCLUDE, report], requirements });
+		assert.equal(await callback(ctx, `atproto ${POST}`), '/?error=permissions_missing');
+		await restore(ctx);
+	}
+	// A held requirement does not skip authorization for a missing exact selection.
+	const flow = await ctx.auth.api.requestPermissions({ scope: [POST, report], requirements: [repoCreate] });
+	assert.ok(flow.url);
+	assert.equal(await callback(ctx, `atproto ${POST} ${reportGranted}`), '/');
+	await restore(ctx);
+	assert.deepEqual(
+		await ctx.auth.api.requestPermissions({ scope: [POST, report], requirements: [repoCreate] }),
+		{ url: null }
+	);
+});
+
+test('a partial Space grant stays protected; recovery is a fresh explicit authorization', async () => {
+	const ctx = await setup(['atproto', POST, report]);
+	enableScopes(ctx);
+	await login(ctx, `atproto ${POST}`);
+	const partial = report.replace('&collection=tools.atmo.moderation.appeal', '');
+	await ctx.auth.api.requestPermissions({ scope: report });
+	assert.equal(await callback(ctx, `atproto ${POST} ${partial}`), '/?error=permissions_missing');
+	await restore(ctx);
+	assert.deepEqual(history(ctx), ['atproto', POST]);
+	// No refresh in between: the partial token is not replayed but cannot be dropped silently.
+	await ctx.auth.api.requestPermissions({ scope: report });
+	assert.equal(lastScope(ctx), `atproto ${POST} ${report}`);
+	assert.equal(await callback(ctx, `atproto ${POST} ${report}`), '/?error=auth_failed');
+	assert.equal(ctx.sessions.data.get(DID).tokenSet.scope, `atproto ${POST} ${partial}`);
+	await ctx.auth.api.startLogin({ handle: 'test.example.com', scope: ['atproto', POST, report] });
+	assert.equal(await callback(ctx, `atproto ${POST} ${report}`), '/');
+	await restore(ctx);
+	assert.deepEqual(history(ctx), ['atproto', POST, report]);
 });
 
 test('partial grant reports missing new permissions without claiming a successful upgrade', async () => {

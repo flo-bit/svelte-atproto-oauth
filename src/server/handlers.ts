@@ -115,11 +115,14 @@ export function createHandlers(config: ResolvedConfig) {
 			const { session } = await oauth.callback(url.searchParams);
 			if (flow.upgrade) {
 				const { scope } = await session.getTokenInfo(false);
-				missingPermissions = flow.requirements?.length
-					? !flow.requirements.every((capability) => hasCapability(scope, capability))
-					: !!flow.additionalScope &&
-						hasScopes(flow.additionalScope, flow.additionalScope) &&
-						!hasScopes(scope, flow.additionalScope);
+				const additional = flow.additionalScope ?? [];
+				// Exact selections are checked on their own; the default rules apply to the rest.
+				const rest = config.scopeReplay?.rest(additional) ?? additional;
+				missingPermissions =
+					!!config.scopeReplay?.exactMissing(scope, additional) ||
+					(flow.requirements?.length
+						? !flow.requirements.every((capability) => hasCapability(scope, capability))
+						: rest.length > 0 && hasScopes(rest, rest) && !hasScopes(scope, rest));
 			}
 			await writeSessionCookie(cookies, config, session.did as Did, flow.sessionId);
 			// New sessions keep request history next to the tokens. No scope equality cookie is needed.

@@ -7,7 +7,7 @@ import {
 	type Scope
 } from '../permissions/index.js';
 import type { RequestLock } from './lock.js';
-import type { RpcReplay } from './rpc-replay.js';
+import type { ScopeReplay } from './scope-replay.js';
 
 export interface AuthorizationHistory {
 	version: 1;
@@ -86,7 +86,7 @@ export function authorizationSessions(
 	store: Store<Did, StoredSession>,
 	flow?: AuthorizationState | null,
 	lock?: RequestLock,
-	replay?: RpcReplay
+	replay?: ScopeReplay
 ): Store<Did, StoredSession> {
 	const snapshots = new Map<Did, SessionWithHistory>();
 	return {
@@ -129,9 +129,10 @@ export function authorizationSessions(
 						)
 							throw new AuthorizationUpgradeError('stale_upgrade');
 						const conserved = replay?.conserved(latest, history) ?? latest;
+						const preserves = replay?.preserves ?? preservesScopes;
 						if (
-							(flow.previousGrant && !preservesScopes(session.tokenSet.scope, flow.previousGrant)) ||
-							!preservesScopes(session.tokenSet.scope, conserved)
+							(flow.previousGrant && !preserves(session.tokenSet.scope, flow.previousGrant)) ||
+							!preserves(session.tokenSet.scope, conserved)
 						)
 							throw new AuthorizationUpgradeError('reduced_grant');
 					}

@@ -77,7 +77,10 @@ export function createApi(config: ResolvedConfig) {
 	): Promise<{ url: string }> {
 		const event = getRequestEvent();
 		if (input.signup && !config.signupPDS) error(403, 'Signup is not enabled');
-		const scope = validateScope(input.scope ?? config.scope, config.scope);
+		const scope = validateScope(
+			input.scope ?? (upgrade ? config.scope : (config.scopeReplay?.login(config.scope) ?? config.scope)),
+			config.scope
+		);
 		const current = await boundSession(event.cookies, config);
 		const currentDid = current?.did ?? null;
 		const identifier = input.handle ?? currentDid;
@@ -196,7 +199,7 @@ export function createApi(config: ResolvedConfig) {
 	}
 
 	async function requestPermissions(input: PermissionInput): Promise<{ url: string | null }> {
-		const snapshot = await permissionSnapshot({}, !!config.rpcReplay);
+		const snapshot = await permissionSnapshot({}, !!config.scopeReplay);
 		if (!snapshot.did) error(401, 'Sign in before requesting permissions');
 		const additional = normalizeScope(input.scope);
 		if (!additional.length) error(400, 'At least one scope is required');
@@ -204,23 +207,25 @@ export function createApi(config: ResolvedConfig) {
 		// An include: reference alone is never considered proof of its current contents.
 		const satisfied = input.requirements?.length
 			? input.requirements.every((c) => hasCapability(snapshot.grantedScope, c))
-			: hasScopes(snapshot.grantedScope, additional);
-		if (satisfied) return { url: null };
+			: (config.scopeReplay?.covers ?? hasScopes)(snapshot.grantedScope, additional);
+		// Requirements never stand in for an exact selection in the same request.
+		if (satisfied && !config.scopeReplay?.exactMissing(snapshot.grantedScope, additional))
+			return { url: null };
 		const previous = input.previousScope ?? snapshot.requestedScope;
 		const scope = upgradeScope({
 			declared: config.scope,
 			requested: snapshot.requestedScope,
 			granted: snapshot.grantedScope,
 			additional,
-			previousScope: config.rpcReplay && previous !== null
-				? config.rpcReplay.history(previous, snapshot.grantedScope)
+			previousScope: config.scopeReplay && previous !== null
+				? config.scopeReplay.history(previous, snapshot.grantedScope)
 				: input.previousScope
 		});
 		try {
 			return await authorize({ scope, returnTo: input.returnTo }, true, {
 				additionalScope: additional,
 				// Use trusted history, never a caller's previousScope, for retirement evidence.
-				previousGrant: config.rpcReplay?.conserved(snapshot.grantedScope, snapshot.requestedScope)
+				previousGrant: config.scopeReplay?.conserved(snapshot.grantedScope, snapshot.requestedScope)
 					?? snapshot.grantedScope,
 				requirements: input.requirements
 			});

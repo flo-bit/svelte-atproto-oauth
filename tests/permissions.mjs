@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
+	exactScope,
 	hasCapability,
+	hasExactScope,
 	hasScopes,
 	normalizeScope,
 	preservesScopes,
@@ -226,3 +228,19 @@ for (const path of [
 ])
 	test(`safe return path retains query, encoding and hash: ${path}`, () =>
 		assert.equal(safeReturnTo(path), path));
+
+test('exact scope identity ignores spelling only, never breadth', () => {
+	const space = 'space:app.example.box?authority=did:plc:abc&skey=self&collection=app.example.a&collection=app.example.b&action=create';
+	const reordered = 'space:app.example.box?action=create&collection=app.example.b&authority=did%3Aplc%3Aabc&collection=app.example.a&skey=self';
+	assert.equal(exactScope(space), exactScope(reordered));
+	assert.equal(exactScope('repo:app.example.post?action=create'), exactScope('repo?collection=app.example.post&action=create'));
+	assert.equal(exactScope('rpc?aud=did:web:x.example%23svc&lxm=app.example.go'), exactScope('rpc:app.example.go?aud=did%3Aweb%3Ax.example%23svc'));
+	for (const other of [space.replace('&collection=app.example.b', ''), `${space}&collection=app.example.c`,
+		space.replace('&action=create', ''), space.replace('space:', 'space?type='), 'repo:app.example.post'])
+		assert.notEqual(exactScope(other), exactScope(space));
+	assert.notEqual(exactScope('repo:app.example.post'), exactScope('repo:app.example.post?action=create'));
+	for (const token of ['atproto', 'transition:generic', 'include:app.example.set', 'space:', 'repo:x?bad=1', 'x?%zz=1'])
+		assert.equal(exactScope(token), null, token);
+	assert.equal(hasExactScope(['atproto', reordered], space), true);
+	assert.equal(hasExactScope(['atproto', `${space}&collection=app.example.c`], space), false);
+});

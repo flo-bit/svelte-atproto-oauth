@@ -8,7 +8,7 @@ import type { Did } from '@atcute/lexicons';
 import { building, dev } from '$app/env';
 import { normalizeScope, validateScope } from '../permissions/index.js';
 import { localRequestLock, type RequestLock } from './lock.js';
-import { rpcReplay, type RpcReplay } from './rpc-replay.js';
+import { scopeReplay, type ScopeReplay } from './scope-replay.js';
 import type { GrantLifetimesOption } from './grant.js';
 import {
 	createActorResolver,
@@ -152,6 +152,12 @@ export interface AtprotoAuthConfig extends IdentityOptions {
 	replayGrantedRpc?: readonly string[];
 
 	/**
+	 * Optional exact permission tokens (for example one Space grant). Left out of the default login
+	 * request and replayed only while the current grant holds that exact permission. Include retired ones.
+	 */
+	replayGrantedScopes?: readonly string[];
+
+	/**
 	 * PDS URL used for new-account signup. Leave undefined to disable
 	 * signup. The user picks dev vs prod themselves
 	 * (e.g. `dev ? 'https://pds.rip/' : 'https://selfhosted.social/'`).
@@ -234,7 +240,7 @@ export interface ResolvedConfig {
 	cookieMaxAge: number;
 	scope: string[];
 	scopeString: string;
-	rpcReplay: RpcReplay;
+	scopeReplay: ScopeReplay;
 	resolveSessions: () => AnyStore;
 	resolveStates: () => AnyStore;
 	requestLock: RequestLock;
@@ -371,7 +377,7 @@ export function resolveConfig(c: AtprotoAuthConfig): ResolvedConfig {
 		cookieMaxAge: c.cookieMaxAge ?? DEFAULT_MAX_AGE,
 		scope,
 		scopeString: scope.join(' '),
-		rpcReplay: rpcReplay(c.replayGrantedRpc, scope),
+		scopeReplay: scopeReplay(c.replayGrantedRpc, c.replayGrantedScopes, scope),
 		resolveSessions,
 		resolveStates: asFactory(states, memStates, 'states'),
 		requestLock: c.requestLock ?? localRequestLock,

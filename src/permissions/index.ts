@@ -72,33 +72,50 @@ const definitions: Record<string, { positional: string; keys: string[] }> = {
 	identity: { positional: 'attr', keys: ['attr'] }
 };
 
-/** Unknown parameters may attenuate access: ignore the entire token, not just those parameters. */
-function parse(token: string): Parsed | null {
+type Split = { resource: string; positional?: string; pairs: [string, string][] };
+
+/** Syntax only: resource, decoded positional value and decoded query pairs. */
+function split(token: string): Split | null {
 	try {
 		if (!/^[\x21\x23-\x5b\x5d-\x7e]+$/.test(token) || /%(?![\da-f]{2})/i.test(token)) return null;
 		const match = /^([a-z]+)(?::([^?]*))?(?:\?(.*))?$/.exec(token);
 		if (!match) return null;
 		const [, resource, positional, query] = match;
+		const pairs: [string, string][] = [];
+		if (query) {
+			for (const pair of query.split('&')) {
+				const at = pair.indexOf('=');
+				if (at < 1) return null;
+				// Scope percent decoding is not HTML form decoding: '+' stays '+'.
+				const value = decodeURIComponent(pair.slice(at + 1));
+				if (!value) return null;
+				pairs.push([decodeURIComponent(pair.slice(0, at)), value]);
+			}
+		}
+		return {
+			resource,
+			positional: positional === undefined ? undefined : decodeURIComponent(positional),
+			pairs
+		};
+	} catch {
+		return null;
+	}
+}
+
+/** Unknown parameters may attenuate access: ignore the entire token, not just those parameters. */
+function parse(token: string): Parsed | null {
+	try {
+		const parts = split(token);
+		if (!parts) return null;
+		const { resource, positional, pairs } = parts;
 		const definition = definitions[resource];
 		if (!definition) return null;
 		const params = new Map<string, string[]>();
-		if (positional !== undefined)
-			params.set(definition.positional, [decodeURIComponent(positional)]);
-		if (query) {
-			for (const pair of query.split('&')) {
-				const split = pair.indexOf('=');
-				if (split < 1) return null;
-				// Scope percent decoding is not HTML form decoding: '+' stays '+'.
-				const key = decodeURIComponent(pair.slice(0, split));
-				const value = decodeURIComponent(pair.slice(split + 1));
-				if (
-					!definition.keys.includes(key) ||
-					!value ||
-					(positional !== undefined && key === definition.positional)
-				)
-					return null;
-				params.set(key, [...(params.get(key) ?? []), value]);
-			}
+		if (positional !== undefined) params.set(definition.positional, [positional]);
+		for (const [key, value] of pairs) {
+			if (!definition.keys.includes(key) || (positional !== undefined && key === definition.positional))
+				return null;
+			params.set(key, [...(params.get(key) ?? []), value]);
 		}
 		const primary = params.get(definition.positional);
 		if (!primary?.length || primary.some((s) => !s)) return null;
@@ -144,6 +161,35 @@ export function standaloneRpc(token: string): Extract<Capability, { type: 'rpc' 
 	return methods.length === 1 && methods[0] !== '*' && aud !== '*'
 		? { type: 'rpc', lxm: methods[0], aud }
 		: null;
+}
+
+/**
+ * Identity of one permission token for exact comparison. Ignores only parameter order, repeated
+ * values, percent-encoding and, for known resources, positional versus named form. Null for
+ * `atproto`, `transition:`, `include:` and malformed tokens. Never a coverage check.
+ */
+export function exactScope(token: string): string | null {
+	const parts = split(token);
+	if (!parts || ['atproto', 'transition', 'include'].includes(parts.resource)) return null;
+	let entries: [string, string][];
+	if (definitions[parts.resource]) {
+		const parsed = parse(token);
+		if (!parsed) return null;
+		entries = [...parsed.params].flatMap(([k, values]) => values.map((v): [string, string] => [k, v]));
+	} else {
+		// Unknown resource: the positional value keeps its own slot, so another spelling fails safe.
+		if (parts.positional === '' || parts.pairs.some(([k]) => !/^[a-zA-Z][a-zA-Z0-9]*$/.test(k)))
+			return null;
+		entries = [...(parts.positional !== undefined ? [[':', parts.positional] as [string, string]] : []), ...parts.pairs];
+	}
+	const params = new Set(entries.map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`));
+	return `${parts.resource}?${[...params].sort().join('&')}`;
+}
+
+/** True only when the grant holds a token with the same exactScope identity. */
+export function hasExactScope(granted: Scope, token: string): boolean {
+	const id = exactScope(token);
+	return id !== null && normalizeScope(granted).some((s) => exactScope(s) === id);
 }
 
 function mimeCovers(granted: string, needed: string): boolean {
