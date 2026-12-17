@@ -32,6 +32,7 @@ export function scopeReplay(
 		if (!id) throw new TypeError('replayGrantedRpc requires standalone concrete RPC tokens');
 		return id;
 	}));
+	const rpcExact = new Set((rpcTokens ?? []).map(exactScope));
 	const exactSelected = new Set((exactTokens ?? []).map((token) => {
 		const id = typeof token === 'string' && !/\s/.test(token) ? exactScope(token) : null;
 		let decoded = '';
@@ -43,7 +44,7 @@ export function scopeReplay(
 		if (!id || decoded.includes('*'))
 			throw new TypeError('replayGrantedScopes requires single exact permission tokens without wildcards');
 		const rpc = rpcKey(token);
-		if (rpc && rpcSelected.has(rpc))
+		if ((rpc && rpcSelected.has(rpc)) || rpcExact.has(id))
 			throw new TypeError('A token cannot be selected by both replayGrantedRpc and replayGrantedScopes');
 		return id;
 	}));
@@ -85,11 +86,15 @@ export function scopeReplay(
 				return s?.exact ? hasExactScope(granted, token) : hasScopes(granted, token);
 			});
 		},
-		/** Whether covers() can decide each token. Opaque tokens outside exact selections cannot. */
-		checkable(tokens: Scope): boolean {
-			return normalizeScope(tokens).every(
-				(token) => select(token)?.exact || hasScopes(tokens, token)
+		/** Whether any exact selection among tokens is not held exactly by the grant. */
+		exactMissing(granted: Scope, tokens: Scope): boolean {
+			return normalizeScope(tokens).some(
+				(token) => select(token)?.exact && !hasExactScope(granted, token)
 			);
+		},
+		/** Tokens other than exact selections, checked by the default rules. */
+		rest(tokens: Scope): string[] {
+			return normalizeScope(tokens).filter((token) => !select(token)?.exact);
 		},
 		/** preservesScopes, except an exact selection may come back in an equivalent spelling. */
 		preserves(granted: Scope, previous: Scope): boolean {
@@ -128,7 +133,8 @@ export function scopeReplay(
 			return normalizeScope(grant).filter((token) => {
 				const s = select(token);
 				if (!s || !requested.has(`${s.exact} ${s.id}`)) return true;
-				return s.exact ? hasExactScope(declared, token) : hasScopes(declared, token);
+				// An exact selection is still kept when another declaration covers it.
+				return (s.exact && hasExactScope(declared, token)) || hasScopes(declared, token);
 			});
 		}
 	};

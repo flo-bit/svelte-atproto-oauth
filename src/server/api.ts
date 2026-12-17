@@ -208,7 +208,9 @@ export function createApi(config: ResolvedConfig) {
 		const satisfied = input.requirements?.length
 			? input.requirements.every((c) => hasCapability(snapshot.grantedScope, c))
 			: (config.scopeReplay?.covers ?? hasScopes)(snapshot.grantedScope, additional);
-		if (satisfied) return { url: null };
+		// Requirements never stand in for an exact selection in the same request.
+		if (satisfied && !config.scopeReplay?.exactMissing(snapshot.grantedScope, additional))
+			return { url: null };
 		const previous = input.previousScope ?? snapshot.requestedScope;
 		const scope = upgradeScope({
 			declared: config.scope,

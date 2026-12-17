@@ -354,6 +354,7 @@ test('exact scope replay rejects ambiguous, broad or overlapping selectors', () 
 		assert.throws(() => resolveConfig({ cookieSecret: secret, replayGrantedScopes: [token] }), /replayGrantedScopes/, token);
 	}
 	assert.throws(() => resolveConfig({ cookieSecret: secret, replayGrantedRpc: [rpc], replayGrantedScopes: [equivalent] }), /both/);
+	assert.throws(() => resolveConfig({ cookieSecret: secret, replayGrantedRpc: [rpc], replayGrantedScopes: [`${rpc}&lxm=app.example.submit`] }), /both/);
 	assert.throws(() => resolveConfig({ cookieSecret: secret, scope: ['atproto', report, reportGranted], replayGrantedScopes: [report] }), /more than one/);
 	assert.doesNotThrow(() => resolveConfig({ cookieSecret: secret, replayGrantedScopes: [report, POST, rpc] }));
 });
@@ -482,6 +483,65 @@ test('a former exact grant without matching history is never retired', async () 
 	enableScopes(ctx, ['atproto', POST, report]);
 	await ctx.auth.api.requestPermissions({ scope: POST });
 	assert.equal(await callback(ctx, `atproto ${POST}`), '/?error=auth_failed');
+});
+
+test('retiring an exact selection keeps a grant still covered by another declaration', async () => {
+	const create = `${POST}?action=create`;
+	for (const startedBefore of [true, false]) {
+		const ctx = await setup(['atproto', POST, create, BLOB]);
+		await login(ctx, `atproto ${POST} ${create}`, `atproto ${create}`);
+		const retire = () => enableScopes(ctx, ['atproto', POST, BLOB], { replayGrantedScopes: [create] });
+		// Snapshot conservation (flow starts after retirement) and latest-grant conservation.
+		if (!startedBefore) retire();
+		await ctx.auth.api.requestPermissions({ scope: BLOB });
+		const flow = [...ctx.states.data.keys()].at(-1);
+		if (startedBefore) retire();
+		assert.equal(await callback(ctx, `atproto ${BLOB}`, { stateId: flow }), '/?error=auth_failed');
+		assert.equal(ctx.sessions.data.get(DID).tokenSet.scope, `atproto ${create}`);
+		await ctx.auth.api.requestPermissions({ scope: BLOB });
+		assert.equal(await callback(ctx, `atproto ${create} ${BLOB}`), '/');
+	}
+});
+
+test('an exact selection is checked on its own in mixed requests and with requirements', async () => {
+	const ctx = await setup(['atproto', POST, INCLUDE, report]);
+	enableScopes(ctx);
+	await login(ctx);
+	const repoCreate = { type: 'repo', collection: 'app.example.post', action: 'create' };
+	for (const requirements of [undefined, [repoCreate]]) {
+		await ctx.auth.api.requestPermissions({ scope: [INCLUDE, report], requirements });
+		assert.equal(await callback(ctx, `atproto ${POST}`), '/?error=permissions_missing');
+		await restore(ctx);
+	}
+	// A held requirement does not skip authorization for a missing exact selection.
+	const flow = await ctx.auth.api.requestPermissions({ scope: [POST, report], requirements: [repoCreate] });
+	assert.ok(flow.url);
+	assert.equal(await callback(ctx, `atproto ${POST} ${reportGranted}`), '/');
+	await restore(ctx);
+	assert.deepEqual(
+		await ctx.auth.api.requestPermissions({ scope: [POST, report], requirements: [repoCreate] }),
+		{ url: null }
+	);
+});
+
+test('a partial Space grant stays protected; recovery is a fresh explicit authorization', async () => {
+	const ctx = await setup(['atproto', POST, report]);
+	enableScopes(ctx);
+	await login(ctx, `atproto ${POST}`);
+	const partial = report.replace('&collection=tools.atmo.moderation.appeal', '');
+	await ctx.auth.api.requestPermissions({ scope: report });
+	assert.equal(await callback(ctx, `atproto ${POST} ${partial}`), '/?error=permissions_missing');
+	await restore(ctx);
+	assert.deepEqual(history(ctx), ['atproto', POST]);
+	// No refresh in between: the partial token is not replayed but cannot be dropped silently.
+	await ctx.auth.api.requestPermissions({ scope: report });
+	assert.equal(lastScope(ctx), `atproto ${POST} ${report}`);
+	assert.equal(await callback(ctx, `atproto ${POST} ${report}`), '/?error=auth_failed');
+	assert.equal(ctx.sessions.data.get(DID).tokenSet.scope, `atproto ${POST} ${partial}`);
+	await ctx.auth.api.startLogin({ handle: 'test.example.com', scope: ['atproto', POST, report] });
+	assert.equal(await callback(ctx, `atproto ${POST} ${report}`), '/');
+	await restore(ctx);
+	assert.deepEqual(history(ctx), ['atproto', POST, report]);
 });
 
 test('partial grant reports missing new permissions without claiming a successful upgrade', async () => {
