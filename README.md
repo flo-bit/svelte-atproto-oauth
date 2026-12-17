@@ -272,6 +272,26 @@ await auth.api.requestPermissions({ scope: submit });
 - On rotation or disablement, remove old tokens from `scope` but **keep them in `replayGrantedRpc`** on all instances while old sessions can exist. This lets a subsequent upgrade drop a retired standalone grant with matching stored request history. It does not revoke access. Other grants, including composite grants and grants without matching standalone history, remain protected. Do not select RPCs shared with permission sets: expanded grants do not identify their source. Overlapping declarations, unknown history or stale in-flight requests may require recovery or a fresh authorization.
 - Deploy consistently before enabling the feature. Restart stale flows rather than editing stored history. No store migration is required. This policy does not change browser-only or delegated auth, login requests, or the pure `upgradeScope` helper.
 
+### Optional exact permissions (server only)
+
+`replayGrantedScopes` applies the same policy to any single permission token, for example a narrowly targeted Space grant. Only the exact permission counts:
+
+```ts
+const report = 'space:app.example.inbox?authority=did:plc:team&skey=self&collection=app.example.report&action=create';
+const auth = createAtprotoAuth({
+  ...config,
+  scope: ['atproto', 'repo:app.example.post', report],
+  replayGrantedScopes: [report] // plus retired ones
+});
+await auth.api.startLogin({ handle }); // requests atproto repo:app.example.post
+await auth.api.requestPermissions({ scope: report }); // only on the explicit action
+```
+
+- Selected tokens are left out of the default login request (when `scope` is omitted) but stay in client metadata. Explicit login scopes are sent unchanged.
+- A grant matches only if it is the same permission: parameter order, repeated values, percent-encoding and positional versus named form may differ. A broader, narrower or partially granted token never matches, so the feature is not treated as granted and is not replayed. `exactScope(token)` from `/permissions` returns the identity used.
+- Each entry must be one token without `*`. `atproto`, `transition:`, `include:` and malformed tokens are rejected, as is a token also selected by `replayGrantedRpc` or matching two declarations. The two options can be combined.
+- History, explicit retry, stale-upgrade, conservation and retirement rules are those of `replayGrantedRpc` above, with exact matching instead of coverage. A PDS may return the token in another spelling; it is still conserved on later upgrades.
+
 ### Permission sets and capability checks
 
 An `include:` reference is not proof of its contents. Supply concrete `requirements` to skip consent when the feature is already granted:
@@ -332,7 +352,7 @@ Only explicit `insufficient_scope`/`InsufficientScope` errors on 401/403 respons
 
 Generation-bound sessions do not sign out just because configured scopes change. Legacy server scope-history cookies can still migrate for an otherwise valid generation-bound session. Existing browser sessions acquire a login generation when starting their first upgrade, without inventing requested-scope history. Browser callbacks must return to the initiating tab with its pending authorization intact; callbacks without that state and old unbound upgrade flows fail closed and must be restarted. If an incremental request raises `PermissionHistoryUnavailableError`, provide `previousScope` with the known original request, or explicitly log in with the full desired scope; expanded sets cannot safely reconstruct legacy history.
 
-Removing a declaration does not revoke existing access. By default, an upgrade retaining a no-longer-declared token fails validation rather than silently dropping it. See `replayGrantedRpc` above for the narrow server opt-in. Loopback client IDs embed scopes, so changing declarations during development can still invalidate old refresh tokens.
+Removing a declaration does not revoke existing access. By default, an upgrade retaining a no-longer-declared token fails validation rather than silently dropping it. See `replayGrantedRpc` and `replayGrantedScopes` above for the narrow server opt-ins. Loopback client IDs embed scopes, so changing declarations during development can still invalidate old refresh tokens.
 
 **Logout can fail, with every store:** `atproto.api.logout()` throws a 503 when the stored session could not be deleted, and the `/client` `logout()` helper rejects (and does not redirect) when the request failed or the response was not a success. Earlier versions cleared the cookies and redirected regardless. Handle the rejection, for example `logout().catch(() => (message = 'Could not sign out. Try again.'))`; a bare `onclick={logout}` leaves an unhandled rejection.
 

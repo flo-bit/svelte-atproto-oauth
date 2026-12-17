@@ -137,10 +137,10 @@ export function createOAuthClient(
 		return options.identity ? boundStore(pinned, options.identity) : pinned;
 	};
 	const wiring: Wiring = options.store
-		? { sessions: authorizationSessions(bind(options.store), flow, requestLock, config.rpcReplay), requestLock, fetch: config.fetch }
+		? { sessions: authorizationSessions(bind(options.store), flow, requestLock, config.scopeReplay), requestLock, fetch: config.fetch }
 		: wireSessions(
 				config.resolveSessions() as Store<Did, StoredSession>,
-				(store, lock) => authorizationSessions(bind(store), flow, lock, config.rpcReplay),
+				(store, lock) => authorizationSessions(bind(store), flow, lock, config.scopeReplay),
 				requestLock,
 				config.fetch
 			);

@@ -118,8 +118,11 @@ export function createHandlers(config: ResolvedConfig) {
 				missingPermissions = flow.requirements?.length
 					? !flow.requirements.every((capability) => hasCapability(scope, capability))
 					: !!flow.additionalScope &&
-						hasScopes(flow.additionalScope, flow.additionalScope) &&
-						!hasScopes(scope, flow.additionalScope);
+						(config.scopeReplay
+							? config.scopeReplay.checkable(flow.additionalScope) &&
+								!config.scopeReplay.covers(scope, flow.additionalScope)
+							: hasScopes(flow.additionalScope, flow.additionalScope) &&
+								!hasScopes(scope, flow.additionalScope));
 			}
 			await writeSessionCookie(cookies, config, session.did as Did, flow.sessionId);
 			// New sessions keep request history next to the tokens. No scope equality cookie is needed.
