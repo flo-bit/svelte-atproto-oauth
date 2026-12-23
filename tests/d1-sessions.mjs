@@ -1,36 +1,26 @@
 import './support/register.mjs';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { nodeRuntime, memoryStore, d1Store, event, DID, OTHER_DID, POST } from './support/runtime.mjs';
+import { d1Store, event, DID, OTHER_DID, POST } from './support/runtime.mjs';
 import { fakeD1, fakeD1Session } from './support/d1.mjs';
-import { pdsRules, isolateLock } from './support/pds-rules.mjs';
+import { secret, settle, lockError, quiet, setup, finish, login, upgrade, expire, ping, refreshToken } from './support/d1-suite.mjs';
 
 const { createAtprotoAuth, SessionLockError, referenceGrantLifetimes } = await import('../src/server/index.ts');
-const { resolveConfig } = await import('../src/server/config.ts');
 const { restoreSession } = await import('../src/server/session.ts');
 const { d1Sessions, d1SessionSchema, pruneD1Sessions, D1SessionSchemaError } = await import('../src/server/stores/d1.ts');
 const { SESSION_COORDINATOR } = await import('../src/server/session-lock.ts');
 const { coordinate } = await import('../src/server/coordinated.ts');
 const { grantInfo } = await import('../src/server/grant.ts');
-const secret = 'TEST-ONLY-cookie-secret';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const settle = (promise) => promise.then((value) => ({ value }), (error) => ({ error }));
 const SESSION = (n, expires = Date.now() + 3600_000) => ({
 	tokenSet: { sub: DID, iss: 'https://as.example.com', access_token: `TEST-ONLY-a${n}`, refresh_token: `TEST-ONLY-r${n}`, expires_at: expires }
 });
-const lockError = (reason) => (e) => e instanceof SessionLockError && e.reason === reason;
 const isWrite = (statements) => statements[0].sql.includes('SET session_json');
 const isAcquire = (statements) => statements[0].sql.startsWith('INSERT INTO');
-/** Runs with console.warn captured. */
-async function quiet(operation) {
-	const warn = console.warn, messages = [];
-	console.warn = (...args) => messages.push(args.join(' '));
-	try {
-		return { value: await operation(), messages };
-	} finally {
-		console.warn = warn;
-	}
-}
+
+// The three tests that wait out a real 30 s lease are in d1-lease-queries.mjs,
+// d1-lease-crashed-holder.mjs and d1-lease-logout.mjs. A file is a process to node:test, so their
+// waits run side by side. `pnpm test` runs four files at a time: those three and one more.
 
 // ---- the store ----
 
@@ -313,54 +303,7 @@ test('pruneD1Sessions removes sessions idle for 400 days and rows of abandoned l
 	assert.equal(await pruneD1Sessions(store.db), 0);
 });
 
-test('store: waiting out a lease stays far below 50 queries per invocation', async () => {
-	// The longest wait with default settings is a login or logout behind a crashed holder: 32 s.
-	const store = await d1Store();
-	const locks = store[SESSION_COORDINATOR];
-	await locks.begin(DID);
-	// Keep the lock held for as long as the caller waits.
-	store.db.sqlite.prepare('UPDATE oauth_sessions SET lease_expires_at = lease_expires_at + 600000').run();
-	store.db.queries.length = 0;
-	const started = Date.now();
-	await assert.rejects(locks.begin(DID, { patient: true }), lockError('busy'));
-	assert.ok(Date.now() - started >= 31_000);
-	assert.ok(store.db.queries.length <= 32, `${store.db.queries.length} queries`);
-});
-
 // ---- the library on top of it ----
-
-async function setup({ delay = 0, scope = ['atproto', POST], store = {} } = {}) {
-	const t = nodeRuntime();
-	const pds = pdsRules(t, { delay });
-	const first = await d1Store();
-	const second = await d1Store(store, first.db);
-	const states = memoryStore();
-	const input = (sessions) => ({ cookieSecret: secret, scope, sessions, states, requestLock: isolateLock() });
-	const a = createAtprotoAuth(input(first)), b = createAtprotoAuth(input(second));
-	return { t, pds, db: first.db, sessions: first, second, states, a, b, config: resolveConfig(input(first)), configB: resolveConfig(input(second)) };
-}
-async function finish(ctx, browser, grant, auth = ctx.a) {
-	const state = [...ctx.states.data.keys()].at(-1);
-	ctx.t.tokens.set(state, { scope: grant, did: ctx.t.did });
-	browser.url = new URL(`https://client.example.com/oauth/callback?state=${state}&code=${state}&iss=https://as.example.com`);
-	return auth.handlers.callback(browser).catch((e) => e.location);
-}
-async function login(ctx, { did = DID, browser = ctx.t.event, grant = 'atproto' } = {}) {
-	ctx.t.did = did;
-	ctx.t.event = browser;
-	await ctx.a.api.startLogin({ handle: 'test.example.com', scope: 'atproto' });
-	assert.equal(await finish(ctx, browser, grant), '/');
-	return browser;
-}
-async function upgrade(ctx, browser) {
-	Object.assign(browser.locals, await restoreSession(browser, ctx.config));
-	ctx.t.event = browser;
-	await ctx.a.api.requestPermissions({ scope: POST });
-	return finish(ctx, browser, `atproto ${POST}`);
-}
-const expire = (ctx, did = DID) => (ctx.sessions.data.get(did).tokenSet.expires_at = 0);
-const ping = (session) => session.handle('/xrpc/app.example.ping');
-const refreshToken = (ctx) => ctx.sessions.data.get(DID).tokenSet.refresh_token;
 
 test('a guest request restores the host’s session while the host’s own requests refresh it', async () => {
 	const ctx = await setup({ delay: 20 });
@@ -473,34 +416,6 @@ test('a caller that waits out a crashed holder’s whole lease then refreshes su
 	assert.equal(restored.did, DID);
 	assert.equal(ctx.pds.stats.refreshes, 1);
 	assert.equal(refreshToken(ctx), ctx.pds.current().refresh);
-});
-
-// Second review, finding 4. The SDK gives a session lookup 30 s, counted from before the wait
-// for the lock (SessionGetter.get), so a wait of 30 s or more would end in a timeout right after
-// the lease was granted. The wait is capped at 20 s instead. Runs in real time: the lease is
-// timed by SQLite's clock and the SDK's timer is AbortSignal.timeout, neither of which a fake
-// clock reaches.
-test('behind a crashed holder of a default 30 s lease, a caller gives up as busy after 20 s and succeeds once the lease ran out', async () => {
-	const ctx = await setup({ delay: 300, store: { waitMs: 45_000 } });
-	const browser = await login(ctx);
-	const cookie = browser.cookies.get('did');
-	expire(ctx);
-	await ctx.sessions[SESSION_COORDINATOR].begin(DID);
-	assert.ok(ctx.sessions.leaseOf(DID).expiresAt - Date.now() > 29_000, 'the default lease');
-	const started = Date.now();
-	await assert.rejects(ctx.b.api.restoreSession(DID), lockError('busy'), 'busy, not a timeout from inside the SDK');
-	const waited = Date.now() - started;
-	assert.ok(waited >= 19_500 && waited < 24_000, `gave up after ${waited} ms although 45 s were asked for`);
-	assert.equal(ctx.pds.stats.tokenRequests.length, 0);
-	assert.equal(browser.cookies.get('did'), cookie);
-	// The next request arrives while the lease still runs, waits out the rest and refreshes with
-	// the whole of its own lease in front of it.
-	const restored = await ctx.b.api.restoreSession(DID);
-	assert.ok(Date.now() - started >= 29_500, 'the 30 s lease was waited out');
-	assert.equal(restored.did, DID);
-	assert.equal(ctx.pds.stats.refreshes, 1);
-	assert.equal(refreshToken(ctx), ctx.pds.current().refresh);
-	assert.equal((await restoreSession(browser, ctx.config)).did, DID);
 });
 
 // Review finding 1. Without pinning, the old object reads the new grant's tokens, the PDS
@@ -852,30 +767,6 @@ test('logout reports failure when the stored session could not be deleted', asyn
 	assert.equal((await ctx.a.handlers.logout(browser).catch((e) => e)).status, 200);
 	assert.equal(browser.cookies.get('did'), undefined);
 	assert.equal(await ctx.b.api.restoreSession(DID), null);
-});
-
-test('logout whose delete fails after the session was read: the grant is revoked, the call fails, cookie and row stay', async () => {
-	const ctx = await setup();
-	const browser = await login(ctx);
-	const cookie = browser.cookies.get('did');
-	ctx.t.event = browser;
-	ctx.db.intercept = async (statements, run) => {
-		if (statements[0].sql.startsWith('DELETE FROM')) throw new Error('TEST database unreachable');
-		return run();
-	};
-	const failed = await quiet(() => settle(ctx.a.api.logout()));
-	assert.equal(failed.value.error.status, 503);
-	assert.deepEqual(failed.messages, ['atproto-oauth: logout could not delete the stored session (SessionLockError)']);
-	assert.equal(ctx.pds.stats.revoked, 1, 'revoked at the authorization server all the same');
-	assert.equal(ctx.pds.alive(), false);
-	assert.equal(browser.cookies.get('did'), cookie);
-	assert.equal(ctx.sessions.data.has(DID), true);
-	ctx.db.intercept = null;
-	// The stored tokens no longer work anywhere; a second logout finishes the job.
-	assert.equal((await ping((await ctx.b.api.restoreSession(DID)).session)).status, 401);
-	assert.deepEqual(await ctx.a.api.logout(), { ok: true });
-	assert.equal(ctx.sessions.data.has(DID), false);
-	assert.equal(browser.cookies.get('did'), undefined);
 });
 
 test('logout succeeds when only the revocation fails, and says which part failed', async () => {
