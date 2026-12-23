@@ -1,5 +1,11 @@
 packages:
   - .
+# miniflare 4 pins ws 8.21.0 exactly and no 4.x release moves it. ws 8.23.4 has the fixes for
+# GHSA-37g9-w4hg-h9qr and for the ws advisories of December 2026 (GHSA-rx28-c24h-x234,
+# GHSA-w7p6-25gg-jppr, GHSA-8862-65x6-997w, GHSA-25qv-j4h4-x525).
+# Remove once miniflare itself depends on ws 8.23.4 or later.
+overrides:
+  'miniflare>ws': 8.23.4
 # Platform binaries come from optional dependencies; their install scripts are not needed.
 allowBuilds:
   esbuild: false
